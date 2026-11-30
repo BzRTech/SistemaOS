@@ -1002,7 +1002,7 @@ app.put('/api/ordens/:id', qualquerUsuario, async (req, res) => {
     // A tela manda a versão que carregou: se a O.S. mudou depois disso, gravar
     // por cima descartaria a observação ou voltaria o status ao valor antigo.
     // (antes das regras de edição: o status velho da tela não é um pedido de mudança)
-    if (o.versao !== undefined && String(o.versao) !== cur.versao)
+    if (o.versao != null && String(o.versao) !== cur.versao)
       return res.status(409).json({ erro: ERRO_CONFLITO });
     const bloqueio = motivoBloqueioEdicao(req.usuario, cur, o, STATUS_VALIDOS);
     if (bloqueio) return res.status(403).json({ erro: bloqueio });
@@ -1495,8 +1495,11 @@ app.post('/api/ordens/:id/atualizar-foto', adminOuEquipe, async (req, res) => {
 app.post('/api/ordens/:id/validar', validadores, async (req, res) => {
   try {
     const { id } = req.params;
-    // só true aceita: "false" (string) não pode fechar a O.S.
-    const aceitar = req.body.aceitar === true;
+    // aceitar precisa ser booleano: "false"/"true" em string ou ausente não
+    // podem nem fechar nem reabrir a O.S. por engano
+    if (typeof req.body.aceitar !== 'boolean')
+      return res.status(400).json({ erro: 'Informe aceitar: true ou false' });
+    const aceitar = req.body.aceitar;
     const motivo = typeof req.body.motivo === 'string' ? req.body.motivo.trim().slice(0, 500) : '';
 
     const os = await buscarOS(id);

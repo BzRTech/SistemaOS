@@ -69,11 +69,19 @@ describe('entradas com tipo inesperado', { skip: !temBanco && 'defina TEST_DATAB
   });
   after(async () => { if (t) await t.fechar(); });
 
-  test('aceitar:"false" (string) não fecha a O.S.', async () => {
+  test('aceitar que não é booleano → 400, sem mexer na O.S.', async () => {
     const id = await t.criarOS({ status: 'aguardando_gestor', empresa: 'Empresa A', equipe: 'Equipe 1' });
-    const r = await t.api('POST', `/api/ordens/${id}/validar`, gestor.token, { aceitar: 'false', motivo: 'refazer' });
+    for (const aceitar of ['false', 'true', 1, undefined]) {
+      const r = await t.api('POST', `/api/ordens/${id}/validar`, gestor.token, { aceitar, motivo: 'x' });
+      assert.equal(r.status, 400, String(aceitar));
+    }
+    assert.equal((await t.lerOS(id)).status, 'aguardando_gestor');
+  });
+
+  test('PUT com versao null é tratado como sem versão', async () => {
+    const id = await t.criarOS({ status: 'aberta' });
+    const r = await t.api('PUT', `/api/ordens/${id}`, seinfra.token, { versao: null, bairro: 'Centro' });
     assert.equal(r.status, 200);
-    assert.equal((await t.lerOS(id)).status, 'reaberta');
   });
 
   test('motivo da rejeição é gravado como texto', async () => {
