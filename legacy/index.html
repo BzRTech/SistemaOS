@@ -2345,7 +2345,12 @@ async function atualizarOS(id, body) {
       method: 'PUT',
       body: JSON.stringify(body),
     });
-    if (!r.ok) throw new Error();
+    if (!r.ok) {
+      // 403 (sem permissão) e 409 (O.S. alterada ao mesmo tempo) têm mensagem própria
+      let msg = '';
+      try { msg = (await r.json()).erro || ''; } catch {}
+      throw new Error(msg);
+    }
     const updated = await r.json();
     const idx = S.ordens.findIndex(o => o.id === id);
     if (idx >= 0) S.ordens[idx] = { ...S.ordens[idx], ...updated, fotoAbertura: undefined, fotosAbertura: undefined, fotoConclusao: undefined };
@@ -2354,7 +2359,7 @@ async function atualizarOS(id, body) {
     toast('✅ Atualizado com sucesso!');
     await abrirDetalhes(id);
   } catch (e) {
-    toast('❌ Erro ao salvar. Verifique a conexão.', 3000);
+    toast(e && e.message ? '❌ ' + e.message : '❌ Erro ao salvar. Verifique a conexão.', 3600);
   }
 }
 
