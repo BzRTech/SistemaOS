@@ -82,3 +82,32 @@ describe('endpoints recusam foto que não é imagem', { skip: !temBanco && 'defi
     assert.equal((await t.lerOS(id)).status, 'aguardando_gestor');
   });
 });
+
+// O GPS também é exibido na tela e na impressão: só aceita "lat,lng".
+describe('gps', { skip: !temBanco && 'defina TEST_DATABASE_URL' }, () => {
+  const { gpsValido } = require('../regras');
+  let t, equipe;
+  before(async () => {
+    t = await subirServidor();
+    equipe = await t.criarUsuario('equipe', { empresa: 'Empresa A', equipe_nome: 'Equipe 1' });
+  });
+  after(async () => { if (t) await t.fechar(); });
+
+  test('gpsValido aceita coordenadas e recusa o resto', () => {
+    assert.equal(gpsValido('-7.115000,-34.863000'), true);
+    assert.equal(gpsValido('-7.1, -34.8'), true);
+    for (const v of ['<img src=x onerror=alert(1)>', '-7.1,-34.8<b>', 'abc', '', null, '999,999']) {
+      assert.equal(gpsValido(v), false, String(v));
+    }
+  });
+
+  test('início, fim, pausa e troca de foto com GPS malicioso → 400', async () => {
+    const ruim = '<img src=x onerror=alert(1)>';
+    const dir = await t.criarOS({ status: 'direcionada', empresa: 'Empresa A', equipe: 'Equipe 1' });
+    assert.equal((await t.api('POST', `/api/ordens/${dir}/registrar-inicio`, equipe.token, { foto: FOTO, gps: ruim })).status, 400);
+    const exe = await t.criarOS({ status: 'em_execucao', empresa: 'Empresa A', equipe: 'Equipe 1' });
+    assert.equal((await t.api('POST', `/api/ordens/${exe}/pausar`, equipe.token, { foto: FOTO, gps: ruim, motivo: 'chuva' })).status, 400);
+    assert.equal((await t.api('POST', `/api/ordens/${exe}/atualizar-foto`, equipe.token, { tipo: 'inicio', foto: FOTO, gps: ruim })).status, 400);
+    assert.equal((await t.api('POST', `/api/ordens/${exe}/registrar-fim`, equipe.token, { foto: FOTO, gps: ruim })).status, 400);
+  });
+});

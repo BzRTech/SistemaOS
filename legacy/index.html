@@ -1867,7 +1867,9 @@ async function importarProtocoloPDF(input) {
           canvas.width  = Math.round(vp.width);
           canvas.height = Math.round(vp.height);
           await page.render({ canvasContext: canvas.getContext('2d'), viewport: vp }).promise;
-          S.fotosPdf.push(canvas.toDataURL('image/jpeg', 0.78));
+          // toDataURL devolve "data:," quando a exportação falha — o servidor recusaria a O.S.
+          const saida = canvas.toDataURL('image/jpeg', 0.78);
+          if (/^data:image\/(jpeg|png);base64,/.test(saida) && saida.length >= 1024) S.fotosPdf.push(saida);
           fotosExtraidas++;
         }
         if (fotosExtraidas > 0) {
@@ -2074,7 +2076,7 @@ async function abrirDetalhes(id) {
         <img src="${os.fotoInicio}" style="width:100%;border-radius:var(--radius-sm);cursor:pointer;max-height:300px;object-fit:cover" onclick="verFoto('${os.fotoInicio}')" alt="Foto início">
       </div>
       <div style="display:flex;gap:12px;margin-top:8px;font-size:12px;color:var(--cinza-texto)">
-        ${os.gpsInicio ? `<span>📍 GPS: ${os.gpsInicio}</span>` : ''}
+        ${os.gpsInicio ? `<span>📍 GPS: ${esc(os.gpsInicio)}</span>` : ''}
         ${os.dataInicioServico ? `<span>📅 ${fmtDataHora(os.dataInicioServico)}</span>` : ''}
       </div>
       ${os.gpsInicio ? `<a href="https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(os.gpsInicio)}" target="_blank" class="btn btn-secondary" style="margin-top:8px;font-size:12px;text-decoration:none">🗺️ Ver no mapa (GPS da foto)</a>` : ''}
@@ -2117,7 +2119,7 @@ async function abrirDetalhes(id) {
         <img src="${os.fotoFim}" style="width:100%;border-radius:var(--radius-sm);cursor:pointer;max-height:300px;object-fit:cover" onclick="verFoto('${os.fotoFim}')" alt="Foto conclusão">
       </div>
       <div style="display:flex;gap:12px;margin-top:8px;font-size:12px;color:var(--cinza-texto)">
-        ${os.gpsFim ? `<span>📍 GPS: ${os.gpsFim}</span>` : ''}
+        ${os.gpsFim ? `<span>📍 GPS: ${esc(os.gpsFim)}</span>` : ''}
         ${os.dataFimServico ? `<span>📅 ${fmtDataHora(os.dataFimServico)}</span>` : ''}
       </div>
       ${os.gpsFim ? `<a href="https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(os.gpsFim)}" target="_blank" class="btn btn-secondary" style="margin-top:8px;font-size:12px;text-decoration:none">🗺️ Ver no mapa (GPS da foto)</a>` : ''}
@@ -2341,9 +2343,11 @@ async function adicionarFotoNaOS(input, tipo) {
 
 async function atualizarOS(id, body) {
   try {
+    // versão da O.S. carregada na tela: o servidor recusa (409) se ela mudou depois
+    const versao = S.osAberta && S.osAberta.id === id ? S.osAberta.versao : undefined;
     const r = await apiFetch(`/api/ordens/${id}`, {
       method: 'PUT',
-      body: JSON.stringify(body),
+      body: JSON.stringify({ ...body, versao }),
     });
     if (!r.ok) {
       // 403 (sem permissão) e 409 (O.S. alterada ao mesmo tempo) têm mensagem própria
@@ -2420,7 +2424,7 @@ function imprimirOS() {
     const rejeitada = maxCiclo > 1 && ciclo < maxCiclo;
     const cicloTxt = (maxCiclo > 1 ? ` · Execução ${ciclo}${rejeitada ? ' (rejeitada)' : ''}` : '')
       + (f.substituida ? ' · refeita' : '');
-    const meta = [f.dataHora ? '📅 ' + fmtDataHora(f.dataHora) : '', f.gps ? '📍 ' + f.gps : '',
+    const meta = [f.dataHora ? '📅 ' + fmtDataHora(f.dataHora) : '', f.gps ? '📍 ' + e(f.gps) : '',
                   f.motivo ? '⏸️ ' + e(f.motivo) : '']
       .filter(Boolean).join(' &nbsp;·&nbsp; ');
     return `<div class="foto-bloco${(rejeitada || f.substituida) ? ' rejeitada' : ''}">
@@ -3007,7 +3011,7 @@ function renderInfoCard(os) {
         ${os.empresaDesignada?`<tr><td>🏢 Empresa</td><td><strong>${esc(os.empresaDesignada)}</strong></td></tr>`:'<tr><td>🏢 Empresa</td><td style="color:var(--cinza-texto)">Não direcionada (só SEINFRA)</td></tr>'}
         ${os.equipeDesignada?`<tr><td>👥 Equipe Designada</td><td><strong>${esc(os.equipeDesignada)}</strong></td></tr>`:''}
         ${os.responsavel?`<tr><td>Responsável</td><td>${esc(os.responsavel)}</td></tr>`:''}
-        <tr><td>Prioridade</td><td class="prio-${esc(os.prioridade)}">${esc(labelPrio(os.prioridade))}</td></tr>
+        <tr><td>Prioridade</td><td class="prio-${esc(os.prioridade)}">${labelPrio(os.prioridade)}</td></tr>
         ${os.tag?`<tr><td>Origem</td><td><span class="tag-pill">🏷️ ${esc(os.tag)}</span></td></tr>`:''}
         ${os.ocorrencias>1?`<tr><td>Recorrência</td><td><span class="recorrente-pill">🔁 ${os.ocorrencias} ocorrências</span><div style="font-size:12px;color:var(--cinza-texto);margin-top:4px">Primeira ocorrência em ${fmtData(os.primeiraOcorrencia||os.criadoEm)}</div></td></tr>`:''}
         ${os.prazo?`<tr><td>Prazo</td><td>${fmtData(os.prazo)}</td></tr>`:''}

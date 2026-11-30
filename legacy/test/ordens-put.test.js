@@ -136,3 +136,60 @@ describe('PUT /api/ordens/:id', { skip: !temBanco && 'defina TEST_DATABASE_URL' 
     assert.equal(os.bairro, 'Centro');
   });
 });
+
+// A tela manda a versão da O.S. que tinha carregada. Se outra pessoa mexeu
+// na O.S. depois disso, a edição é recusada (409) em vez de descartar a
+// observação em silêncio ou reverter o status com o valor antigo da tela.
+describe('PUT /api/ordens/:id com tela desatualizada', { skip: !temBanco && 'defina TEST_DATABASE_URL' }, () => {
+  let t, admin, seinfra, goldman;
+  before(async () => {
+    t = await subirServidor();
+    admin = await t.criarUsuario('admin');
+    seinfra = await t.criarUsuario('seinfra');
+    goldman = await t.criarUsuario('goldman', { empresa: 'Empresa A' });
+    await t.criarUsuario('equipe', { empresa: 'Empresa A', equipe_nome: 'Equipe 1' });
+  });
+  after(async () => { if (t) await t.fechar(); });
+
+  test('a leitura da O.S. traz a versão', async () => {
+    const id = await t.criarOS({ status: 'aberta' });
+    const os = (await t.api('GET', `/api/ordens/${id}`, seinfra.token)).json;
+    assert.ok(os.versao, 'versao presente');
+  });
+
+  test('observação feita numa tela desatualizada → 409, nada se perde', async () => {
+    const id = await t.criarOS({ status: 'encaminhada', empresa: 'Empresa A' });
+    const tela = (await t.api('GET', `/api/ordens/${id}`, seinfra.token)).json;
+    // enquanto isso, a empresa encaminha a O.S. para a equipe
+    assert.equal((await t.api('POST', `/api/ordens/${id}/encaminhar`, goldman.token, { equipe: 'Equipe 1' })).status, 200);
+    const r = await t.api('PUT', `/api/ordens/${id}`, seinfra.token, {
+      versao: tela.versao, status: tela.status,
+      historico: [...tela.historico, { status: tela.status, data: new Date().toISOString(), obs: 'minha obs' }],
+    });
+    assert.equal(r.status, 409);
+    assert.equal((await t.lerOS(id)).status, 'direcionada');
+  });
+
+  test('admin numa tela desatualizada não reverte a etapa', async () => {
+    const id = await t.criarOS({ status: 'encaminhada', empresa: 'Empresa A' });
+    const tela = (await t.api('GET', `/api/ordens/${id}`, admin.token)).json;
+    await t.api('POST', `/api/ordens/${id}/encaminhar`, goldman.token, { equipe: 'Equipe 1' });
+    const r = await t.api('PUT', `/api/ordens/${id}`, admin.token, { versao: tela.versao, status: tela.status, bairro: 'X' });
+    assert.equal(r.status, 409);
+    assert.equal((await t.lerOS(id)).status, 'direcionada');
+  });
+
+  test('com a versão atual, a edição passa', async () => {
+    const id = await t.criarOS({ status: 'aberta' });
+    const tela = (await t.api('GET', `/api/ordens/${id}`, seinfra.token)).json;
+    const r = await t.api('PUT', `/api/ordens/${id}`, seinfra.token, { versao: tela.versao, bairro: 'Centro' });
+    assert.equal(r.status, 200);
+  });
+
+  test('O.S. finalizada não é editada por quem não é admin', async () => {
+    const id = await t.criarOS({ status: 'fechada', empresa: 'Empresa A' });
+    assert.equal((await t.api('PUT', `/api/ordens/${id}`, goldman.token, { descricao: 'mudei' })).status, 403);
+    assert.equal((await t.api('PUT', `/api/ordens/${id}`, seinfra.token, { descricao: 'mudei' })).status, 403);
+    assert.equal((await t.api('PUT', `/api/ordens/${id}`, admin.token, { descricao: 'corrigido' })).status, 200);
+  });
+});

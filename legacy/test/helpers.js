@@ -3,6 +3,13 @@
 // (TEST_DATABASE_URL). O banco é zerado a cada arquivo de teste — nunca
 // aponte TEST_DATABASE_URL para o banco de produção.
 const { randomUUID } = require('node:crypto');
+const { after } = require('node:test');
+
+// O server.js é carregado uma vez por arquivo de teste (cache do require), e
+// o pool dele é compartilhado entre os describe do arquivo: só é encerrado no
+// fim do arquivo, não a cada describe.
+let poolCompartilhado = null;
+after(async () => { if (poolCompartilhado) await poolCompartilhado.end(); });
 
 const TEST_DATABASE_URL = process.env.TEST_DATABASE_URL;
 const temBanco = !!TEST_DATABASE_URL;
@@ -17,6 +24,7 @@ async function subirServidor(opcoes = {}) {
   if (opcoes.semJwtSecret) delete process.env.JWT_SECRET;
   else process.env.JWT_SECRET = process.env.JWT_SECRET || 'segredo-de-teste';
   const { app, pool, iniciarBanco, JWT_SECRET } = require('../server.js');
+  poolCompartilhado = pool;
   await pool.query('DROP TABLE IF EXISTS ordens_servico, usuarios, auditoria CASCADE');
   await iniciarBanco();
   await pool.query('DELETE FROM usuarios'); // remove o admin criado pelo seed
@@ -76,7 +84,6 @@ async function subirServidor(opcoes = {}) {
 
   async function fechar() {
     await new Promise(resolve => server.close(resolve));
-    await pool.end();
   }
 
   return { base, pool, api, criarUsuario, criarOS, lerOS, fechar };

@@ -40,6 +40,8 @@ function motivoBloqueioEdicao(usuario, cur, body, statusValidos) {
     return 'Você só pode editar as O.S. que abriu.';
 
   const admin = usuario.perfil === 'admin';
+  if (!admin && ['fechada', STATUS_CANCELADA].includes(cur.status))
+    return 'Esta O.S. já foi finalizada e não pode mais ser editada.';
 
   if (body.status !== undefined && body.status !== cur.status) {
     const cancelamento = body.status === STATUS_CANCELADA &&
@@ -86,6 +88,14 @@ function acrescentarHistorico(existente, enviado, { status, usuarioId, agora = n
   return [...atual, ...novas];
 }
 
+// GPS chega como "lat,lng" (EXIF da foto ou geolocalização do aparelho) e é
+// exibido na tela e na impressão — qualquer outra coisa é recusada.
+const RE_GPS = /^\s*(-?\d{1,2}(?:\.\d{1,10})?)\s*,\s*(-?\d{1,3}(?:\.\d{1,10})?)\s*$/;
+function gpsValido(v) {
+  const m = typeof v === 'string' && v.match(RE_GPS);
+  return !!m && Math.abs(+m[1]) <= 90 && Math.abs(+m[2]) <= 180;
+}
+
 // Fotos chegam do navegador como data URI (canvas.toDataURL). Qualquer outra
 // coisa é recusada: o valor é exibido em <img src> e em atributos onclick, e
 // uma string arbitrária ali vira XSS armazenado.
@@ -102,5 +112,5 @@ function fotosValidas(v) {
 
 module.exports = {
   STATUS_CANCELADA, PERFIS_CRIADORES,
-  podeAcessarOS, motivoBloqueioEdicao, acrescentarHistorico, fotoValida, fotosValidas,
+  podeAcessarOS, motivoBloqueioEdicao, acrescentarHistorico, fotoValida, fotosValidas, gpsValido,
 };
