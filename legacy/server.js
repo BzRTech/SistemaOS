@@ -419,6 +419,8 @@ function mapRow(r, incluirFotos) {
     motivoPausa: (r.pausada && r.status === 'em_execucao') ? (r.motivo_pausa || null) : null,
     pausadaEm: (r.pausada && r.status === 'em_execucao') ? (r.pausada_em || null) : null,
     dataSolicitacao: r.data_solicitacao || null,
+    // a tela usa para mostrar cancelar/excluir ao assistente só nas O.S. dele
+    criadoPor: r.criado_por || null,
     fotosPdf: incluirFotos ? parseFotos(r.fotos_pdf) : undefined,
   };
 }
