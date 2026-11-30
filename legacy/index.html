@@ -957,7 +957,10 @@ function parseExifData(view, start) {
           const refOff = gpsTags[0x0003].valOff;
           if (String.fromCharCode(view.getUint8(refOff)) === 'W') lon = -lon;
         }
-        result.gps = `${lat.toFixed(6)},${lon.toFixed(6)}`;
+        // EXIF corrompido (denominador 0, fora da faixa): ignora e deixa a
+        // tela cair para o GPS do aparelho — o servidor recusaria o valor
+        if (isFinite(lat) && isFinite(lon) && Math.abs(lat) <= 90 && Math.abs(lon) <= 180 && (lat || lon))
+          result.gps = `${lat.toFixed(6)},${lon.toFixed(6)}`;
       }
     }
   } catch(e) { console.warn('EXIF parse error:', e); }
@@ -2815,7 +2818,7 @@ function renderRelatorio() {
     ${tops.map(([tipo,qtd]) => `
       <div style="margin-bottom:8px">
         <div style="display:flex;justify-content:space-between;font-size:12px">
-          <span>${tipo}</span><span style="font-weight:700">${qtd}</span>
+          <span>${esc(tipo)}</span><span style="font-weight:700">${qtd}</span>
         </div>
         ${pct(qtd)}
       </div>`).join('')}
@@ -2999,12 +3002,12 @@ function renderInfoCard(os) {
       <table class="info-table">
         <tr><td>Tipo</td><td>${esc(os.tipo||'–')}</td></tr>
         <tr><td>Endereço</td><td>${esc(os.endereco||'–')}</td></tr>
-        <tr><td>Bairro</td><td>
+        <tr><td>Bairro</td><td>${!podeEditarFinalizada(os) ? esc(os.bairro || '–') : `
           <select class="form-input" style="padding:6px 10px;font-size:13px;width:auto;min-width:180px" onchange="salvarBairro(this.value)">
             <option value="">— sem bairro —</option>
             ${opcoesBairros(os.bairro)}
           </select>
-          ${(!os.bairro && bairroSugeridoOS(os)) ? `<button type="button" class="btn-sugestao" onclick="salvarBairro('${bairroSugeridoOS(os).replace(/'/g,"\\'")}')">📍 Usar da coordenada: ${bairroSugeridoOS(os)}</button>` : ''}
+          ${(!os.bairro && bairroSugeridoOS(os)) ? `<button type="button" class="btn-sugestao" onclick="salvarBairro('${bairroSugeridoOS(os).replace(/'/g,"\\'")}')">📍 Usar da coordenada: ${esc(bairroSugeridoOS(os))}</button>` : ''}`}
         </td></tr>
         ${os.referencia?`<tr><td>Referência</td><td>${esc(os.referencia)}</td></tr>`:''}
         <tr><td>Solicitante</td><td>${esc(os.solicitante||'–')}</td></tr>
@@ -3131,7 +3134,7 @@ function processarCSV(texto, nomeArquivo) {
 
   const idx = mapearColunas(linhas[0]);
   if (idx.endereco === undefined && idx.descricao === undefined) {
-    preview.innerHTML = `<div class="alert alert-error">❌ Não encontrei coluna de endereço nem de descrição no cabeçalho:<br><code>${linhas[0].join(' | ')}</code></div>`;
+    preview.innerHTML = `<div class="alert alert-error">❌ Não encontrei coluna de endereço nem de descrição no cabeçalho:<br><code>${esc(linhas[0].join(' | '))}</code></div>`;
     return;
   }
 
@@ -3518,6 +3521,10 @@ async function validarOS(id, aceitar) {
 // ── HELPERS ───────────────────────────────────────────────────────────────────
 // Cancelar e excluir: só quem abre O.S. (o assistente, só as que ele abriu).
 // O servidor aplica a mesma regra; aqui só evita mostrar botão que daria 403.
+// O.S. fechada/cancelada: só o admin ainda edita (o servidor aplica a regra).
+function podeEditarFinalizada(os) {
+  return !['fechada', 'cancelada'].includes(os && os.status) || getUsuario().perfil === 'admin';
+}
 function podeGerenciarOS(os) {
   const u = getUsuario();
   if (u.perfil === 'admin' || u.perfil === 'seinfra') return true;

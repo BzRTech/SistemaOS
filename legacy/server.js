@@ -7,7 +7,7 @@ const { v4: uuidv4 } = require('uuid');
 const bcrypt = require('bcryptjs');
 const jwt    = require('jsonwebtoken');
 const {
-  podeAcessarOS, motivoBloqueioEdicao, acrescentarHistorico, fotosValidas, gpsValido,
+  podeAcessarOS, motivoBloqueioEdicao, acrescentarHistorico, fotosValidas, fotosNovasValidas, gpsValido,
 } = require('./regras');
 const ERRO_GPS_INVALIDO = 'GPS inválido: envie as coordenadas como "latitude,longitude".';
 const ERRO_FOTO_INVALIDA = 'Foto inválida: envie uma imagem (JPEG ou PNG).';
@@ -927,7 +927,9 @@ app.post('/api/ordens/importar', criadorOS, async (req, res) => {
   if (lista.length > 2000) {
     return res.status(400).json({ erro: 'Máximo de 2000 ordens por importação' });
   }
-  if (lista.some(o => !o || !fotosValidas(o.fotoAbertura) || !fotosValidas(o.fotosPdf || o.fotos_pdf)))
+  if (lista.some(o => !o || typeof o !== 'object'))
+    return res.status(400).json({ erro: 'Cada item de ordens precisa ser um objeto' });
+  if (lista.some(o => !fotosValidas(o.fotoAbertura) || !fotosValidas(o.fotosPdf || o.fotos_pdf)))
     return res.status(400).json({ erro: ERRO_FOTO_INVALIDA });
 
   const client = await pool.connect();
@@ -990,8 +992,6 @@ app.put('/api/ordens/:id', qualquerUsuario, async (req, res) => {
   try {
     const { id } = req.params;
     const o = req.body || {};
-    if (!fotosValidas(o.fotoAbertura) || !fotosValidas(o.fotoConclusao))
-      return res.status(400).json({ erro: ERRO_FOTO_INVALIDA });
     const cur = await buscarOS(id);
     if (!cur) return res.status(404).json({ erro: 'Nao encontrada' });
     // Isolamento por empresa/equipe, assistente só nas próprias O.S., e nada
@@ -1005,6 +1005,9 @@ app.put('/api/ordens/:id', qualquerUsuario, async (req, res) => {
       return res.status(409).json({ erro: ERRO_CONFLITO });
     const bloqueio = motivoBloqueioEdicao(req.usuario, cur, o, STATUS_VALIDOS);
     if (bloqueio) return res.status(403).json({ erro: bloqueio });
+    if (!fotosNovasValidas(o.fotoAbertura, parseFotos(cur.foto_abertura)) ||
+        !fotosNovasValidas(o.fotoConclusao, parseFotos(cur.foto_conclusao)))
+      return res.status(400).json({ erro: ERRO_FOTO_INVALIDA });
     const manter = (novo, antigo) => (novo !== undefined ? novo : antigo);
     const statusFinal = manter(o.status, cur.status);
     const historico = acrescentarHistorico(parseHistorico(cur.historico), o.historico, {
@@ -1556,7 +1559,7 @@ app.post('/api/ordens/:id/validar', validadores, async (req, res) => {
         });
         return res.json(mapRow(rows[0], true));
       }
-      return rejeitar();
+      return await rejeitar();
     }
 
     // ── Etapa 2: validação final da SEINFRA ──
@@ -1587,7 +1590,7 @@ app.post('/api/ordens/:id/validar', validadores, async (req, res) => {
         });
         return res.json(mapRow(rows[0], true));
       }
-      return rejeitar();
+      return await rejeitar();
     }
 
     return res.status(400).json({ erro: 'Esta O.S. não está em fase de validação.' });

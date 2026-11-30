@@ -111,3 +111,28 @@ describe('gps', { skip: !temBanco && 'defina TEST_DATABASE_URL' }, () => {
     assert.equal((await t.api('POST', `/api/ordens/${exe}/registrar-fim`, equipe.token, { foto: FOTO, gps: ruim })).status, 400);
   });
 });
+
+// Fotos gravadas antes da validação (ex.: "data:," de uma exportação de canvas
+// que falhou) não podem travar a edição: a tela reenvia a lista inteira.
+describe('fotos antigas já gravadas', { skip: !temBanco && 'defina TEST_DATABASE_URL' }, () => {
+  let t, seinfra;
+  before(async () => {
+    t = await subirServidor();
+    seinfra = await t.criarUsuario('seinfra');
+  });
+  after(async () => { if (t) await t.fechar(); });
+
+  test('reenviar uma foto antiga inválida junto com uma nova válida é aceito', async () => {
+    const id = await t.criarOS({ status: 'aberta' });
+    await t.pool.query(`UPDATE ordens_servico SET foto_abertura = 'data:,' WHERE id = $1`, [id]);
+    const r = await t.api('PUT', `/api/ordens/${id}`, seinfra.token, { fotoAbertura: ['data:,', FOTO] });
+    assert.equal(r.status, 200);
+  });
+
+  test('uma foto nova inválida continua sendo recusada', async () => {
+    const id = await t.criarOS({ status: 'aberta' });
+    await t.pool.query(`UPDATE ordens_servico SET foto_abertura = 'data:,' WHERE id = $1`, [id]);
+    const r = await t.api('PUT', `/api/ordens/${id}`, seinfra.token, { fotoAbertura: ['data:,', MALICIOSA] });
+    assert.equal(r.status, 400);
+  });
+});

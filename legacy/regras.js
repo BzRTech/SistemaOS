@@ -110,7 +110,15 @@ function fotosValidas(v) {
   return lista.every(f => !f || fotoValida(f));
 }
 
+// Na edição a tela reenvia a lista inteira de fotos. As que já estavam
+// gravadas (de antes desta validação) passam; só as novas são conferidas.
+function fotosNovasValidas(enviadas, existentes) {
+  if (enviadas === undefined || enviadas === null || enviadas === '') return true;
+  const lista = Array.isArray(enviadas) ? enviadas : [enviadas];
+  return lista.every(f => !f || fotoValida(f) || existentes.includes(f));
+}
+
 module.exports = {
   STATUS_CANCELADA, PERFIS_CRIADORES,
-  podeAcessarOS, motivoBloqueioEdicao, acrescentarHistorico, fotoValida, fotosValidas, gpsValido,
+  podeAcessarOS, motivoBloqueioEdicao, acrescentarHistorico, fotoValida, fotosValidas, fotosNovasValidas, gpsValido,
 };

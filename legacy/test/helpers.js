@@ -55,6 +55,8 @@ async function subirServidor(opcoes = {}) {
         ...(token ? { Authorization: 'Bearer ' + token } : {}),
       },
       body: corpo === undefined ? undefined : JSON.stringify(corpo),
+      // requisição que nunca responde (erro não tratado no servidor) falha o teste
+      signal: AbortSignal.timeout(10000),
     });
     let json = null;
     try { json = await r.json(); } catch {}
