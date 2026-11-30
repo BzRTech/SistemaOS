@@ -957,7 +957,10 @@ function parseExifData(view, start) {
           const refOff = gpsTags[0x0003].valOff;
           if (String.fromCharCode(view.getUint8(refOff)) === 'W') lon = -lon;
         }
-        result.gps = `${lat.toFixed(6)},${lon.toFixed(6)}`;
+        // EXIF corrompido (denominador 0, fora da faixa): ignora e deixa a
+        // tela cair para o GPS do aparelho — o servidor recusaria o valor
+        if (isFinite(lat) && isFinite(lon) && Math.abs(lat) <= 90 && Math.abs(lon) <= 180 && (lat || lon))
+          result.gps = `${lat.toFixed(6)},${lon.toFixed(6)}`;
       }
     }
   } catch(e) { console.warn('EXIF parse error:', e); }
@@ -996,18 +999,18 @@ async function carregarCadastros() {
   if (selEmp) {
     const atual = selEmp.value;
     selEmp.innerHTML = '<option value="">— nenhuma (só SEINFRA) —</option>' +
-      S.empresas.map(e => `<option value="${e}">${e}</option>`).join('');
+      S.empresas.map(e => `<option value="${esc(e)}">${esc(e)}</option>`).join('');
     selEmp.value = atual;
   }
   // datalists dos campos de edição (Responsável / Equipe) com o cadastro real
   const dlEq = document.getElementById('eqSugestoes');
   if (dlEq) {
     const labels = S.equipes.map(q => q.empresa ? `${q.empresa} — ${q.equipe}` : q.equipe);
-    dlEq.innerHTML = [...new Set([...S.empresas, ...labels])].map(v => `<option value="${v}">`).join('');
+    dlEq.innerHTML = [...new Set([...S.empresas, ...labels])].map(v => `<option value="${esc(v)}">`).join('');
   }
   const dlResp = document.getElementById('respSugestoes');
   if (dlResp) {
-    dlResp.innerHTML = S.empresas.map(v => `<option value="${v}">`).join('');
+    dlResp.innerHTML = S.empresas.map(v => `<option value="${esc(v)}">`).join('');
   }
 }
 
@@ -1587,23 +1590,23 @@ function renderLista() {
     <div class="os-card ${os.status}" onclick="abrirDetalhes('${os.id}')">
       <div class="os-card-header">
         <div>
-          <div class="os-numero">${os.numero}</div>
-          <div class="os-titulo">${(os.descricao||os.tipo||'').substring(0,65)}${(os.descricao||'').length>65?'...':''}</div>
+          <div class="os-numero">${esc(os.numero)}</div>
+          <div class="os-titulo">${esc((os.descricao||os.tipo||'').substring(0,65))}${(os.descricao||'').length>65?'...':''}</div>
         </div>
         <span class="os-badge badge-${os.status}">${labelStatus(os.status)}</span>
       </div>
       <div class="os-info-row">
-        <div class="os-info-item">📍 ${os.endereco||'–'}${os.bairro?', '+os.bairro:''}</div>
+        <div class="os-info-item">📍 ${esc(os.endereco||'–')}${os.bairro?', '+esc(os.bairro):''}</div>
         ${os.prazo?`<div class="os-info-item">📅 ${fmtData(os.prazo)}</div>`:''}
         ${os.prioridade==='alta'?`<div class="os-info-item prio-alta">🔴 Urgente</div>`:''}
       </div>
       ${os.ocorrencias>1||os.tag?`<div class="os-info-row" style="margin-top:6px;gap:6px">
-        ${os.tag?`<span class="tag-pill">🏷️ ${os.tag}</span>`:''}
+        ${os.tag?`<span class="tag-pill">🏷️ ${esc(os.tag)}</span>`:''}
         ${os.ocorrencias>1?`<span class="recorrente-pill">🔁 Recorrente · ${os.ocorrencias} ocorrências desde ${fmtData(os.primeiraOcorrencia||os.criadoEm)}</span>`:''}
       </div>`:''}
       <div class="os-info-row" style="margin-top:4px">
-        ${os.empresaDesignada?`<div class="os-info-item">🏢 ${os.empresaDesignada}</div>`:''}
-        ${os.equipeDesignada?`<div class="os-info-item">👥 ${os.equipeDesignada}</div>`:''}
+        ${os.empresaDesignada?`<div class="os-info-item">🏢 ${esc(os.empresaDesignada)}</div>`:''}
+        ${os.equipeDesignada?`<div class="os-info-item">👥 ${esc(os.equipeDesignada)}</div>`:''}
         <div class="os-info-item">🕐 ${fmtDataHora(os.criadoEm)}</div>
       </div>
       <div class="os-fotos-row">
@@ -1654,7 +1657,7 @@ function popularFiltroBairro() {
       .sort((a, b) => a.localeCompare(b, 'pt'));
     if (!bairros.includes(S.bairroFiltro)) S.bairroFiltro = 'todos';
     sel.innerHTML = '<option value="todos">🏘️ Todos os bairros</option>' +
-      bairros.map(b => `<option value="${b.replace(/"/g,'&quot;')}"${b===S.bairroFiltro?' selected':''}>${b}</option>`).join('');
+      bairros.map(b => `<option value="${esc(b)}"${b===S.bairroFiltro?' selected':''}>${esc(b)}</option>`).join('');
   }
   const selTag = document.getElementById('filtroTag');
   if (selTag) {
@@ -1663,7 +1666,7 @@ function popularFiltroBairro() {
     const temSemTag = S.ordens.some(o => !(o.tag||'').trim());
     if (S.tagFiltro !== '__sem__' && !tags.includes(S.tagFiltro)) S.tagFiltro = 'todos';
     selTag.innerHTML = '<option value="todos">🏷️ Todas as tags</option>' +
-      tags.map(t => `<option value="${t.replace(/"/g,'&quot;')}"${t===S.tagFiltro?' selected':''}>🏷️ ${t}</option>`).join('') +
+      tags.map(t => `<option value="${esc(t)}"${t===S.tagFiltro?' selected':''}>🏷️ ${esc(t)}</option>`).join('') +
       (tags.length && temSemTag ? `<option value="__sem__"${S.tagFiltro==='__sem__'?' selected':''}>(sem tag)</option>` : '');
   }
   // Filtro de empresa — só faz sentido para quem vê várias empresas (SEINFRA/assistente/admin).
@@ -1681,7 +1684,7 @@ function popularFiltroBairro() {
     const temSemEmpresa = S.ordens.some(o => !(o.empresaDesignada||'').trim());
     if (S.empresaFiltro !== '__sem__' && !empresas.includes(S.empresaFiltro)) S.empresaFiltro = 'todos';
     selEmp.innerHTML = '<option value="todos">🏢 Todas as empresas</option>' +
-      empresas.map(e => `<option value="${e.replace(/"/g,'&quot;')}"${e===S.empresaFiltro?' selected':''}>🏢 ${e}</option>`).join('') +
+      empresas.map(e => `<option value="${esc(e)}"${e===S.empresaFiltro?' selected':''}>🏢 ${esc(e)}</option>`).join('') +
       (temSemEmpresa ? `<option value="__sem__"${S.empresaFiltro==='__sem__'?' selected':''}>(sem empresa)</option>` : '');
   }
 }
@@ -1800,7 +1803,7 @@ function toggleNovaEquipe() {
   eqSel.disabled = !empresa;
   const equipes = S.equipes.filter(q => q.empresa === empresa).map(q => q.equipe);
   eqSel.innerHTML = '<option value="">— a empresa direciona —</option>' +
-    equipes.map(e => `<option value="${e}">${e}</option>`).join('');
+    equipes.map(e => `<option value="${esc(e)}">${esc(e)}</option>`).join('');
   if (!empresa) eqSel.value = '';
 }
 
@@ -1867,8 +1870,12 @@ async function importarProtocoloPDF(input) {
           canvas.width  = Math.round(vp.width);
           canvas.height = Math.round(vp.height);
           await page.render({ canvasContext: canvas.getContext('2d'), viewport: vp }).promise;
-          S.fotosPdf.push(canvas.toDataURL('image/jpeg', 0.78));
-          fotosExtraidas++;
+          // toDataURL devolve "data:," quando a exportação falha — o servidor recusaria a O.S.
+          const saida = canvas.toDataURL('image/jpeg', 0.78);
+          if (/^data:image\/(jpeg|png);base64,/.test(saida) && saida.length >= 1024) {
+            S.fotosPdf.push(saida);
+            fotosExtraidas++;
+          }
         }
         if (fotosExtraidas > 0) {
           renderGridFotos('previewFotosPdf', S.fotosPdf, 'removerFotoPdf', 'verFotoPdf');
@@ -1987,13 +1994,13 @@ async function abrirDetalhes(id) {
             <div class="form-card-title" style="color:var(--azul)">🏢 ${trocandoEmpresa ? 'Trocar Empresa' : 'Direcionar para Empresa'}</div>
             ${trocandoEmpresa
               ? `<p style="font-size:12px;color:var(--cinza-texto);margin-bottom:10px">
-                   Empresa atual: <strong>${os.empresaDesignada}</strong>. Selecione outra para transferir a O.S.
-                   ${os.equipeDesignada ? `<br>A <strong>${os.equipeDesignada}</strong> será desvinculada — a nova empresa escolhe a própria equipe.` : ''}
+                   Empresa atual: <strong>${esc(os.empresaDesignada)}</strong>. Selecione outra para transferir a O.S.
+                   ${os.equipeDesignada ? `<br>A <strong>${esc(os.equipeDesignada)}</strong> será desvinculada — a nova empresa escolhe a própria equipe.` : ''}
                  </p>`
               : '<p style="font-size:12px;color:var(--cinza-texto);margin-bottom:10px">Selecione a empresa que executará o serviço.</p>'}
             <select class="form-input" id="selectEmpresa">
               <option value="">Selecione a empresa...</option>
-              ${S.empresas.map(e => `<option value="${e}"${e === os.empresaDesignada ? ' disabled' : ''}>${e}${e === os.empresaDesignada ? ' (atual)' : ''}</option>`).join('')}
+              ${S.empresas.map(e => `<option value="${esc(e)}"${e === os.empresaDesignada ? ' disabled' : ''}>${esc(e)}${e === os.empresaDesignada ? ' (atual)' : ''}</option>`).join('')}
             </select>
             ${S.empresas.length ? '' : '<p style="font-size:12px;color:var(--vermelho);margin-top:6px">Nenhuma empresa cadastrada. Cadastre um usuário do perfil Empresa primeiro.</p>'}
             <button class="btn btn-primary" style="margin-top:10px" onclick="direcionarEmpresa('${os.id}')">🏢 ${trocandoEmpresa ? 'Trocar Empresa' : 'Direcionar'}</button>
@@ -2007,14 +2014,14 @@ async function abrirDetalhes(id) {
         acoesHtml += `
           <div class="form-card" style="border:2px solid ${reaberta ? 'var(--vermelho)' : '#8a5fd0'};background:${reaberta ? 'rgba(185,28,28,0.06)' : 'rgba(138,95,208,0.06)'}">
             <div class="form-card-title" style="color:${reaberta ? 'var(--vermelho)' : '#8a5fd0'}">${reaberta ? '🔄 O.S. Rejeitada — Redirecionar Equipe' : (trocar ? '🔄 Trocar Equipe' : '📤 Encaminhar para Equipe')}</div>
-            ${reaberta && os.motivoRejeicao ? `<p style="font-size:12px;color:var(--vermelho);margin-bottom:8px">Motivo da rejeição: <strong>${os.motivoRejeicao}</strong></p>` : ''}
+            ${reaberta && os.motivoRejeicao ? `<p style="font-size:12px;color:var(--vermelho);margin-bottom:8px">Motivo da rejeição: <strong>${esc(os.motivoRejeicao)}</strong></p>` : ''}
             ${reaberta ? `<p style="font-size:12px;color:var(--cinza-texto);margin-bottom:8px">Selecione a equipe que fará a correção do serviço.</p>` : ''}
-            ${trocar ? `<p style="font-size:12px;color:var(--cinza-texto);margin-bottom:8px">Equipe atual: <strong>${os.equipeDesignada}</strong>. Selecione outra para trocar.</p>` : ''}
+            ${trocar ? `<p style="font-size:12px;color:var(--cinza-texto);margin-bottom:8px">Equipe atual: <strong>${esc(os.equipeDesignada)}</strong>. Selecione outra para trocar.</p>` : ''}
             <select class="form-input" id="selectEquipe">
               <option value="">Selecione a equipe...</option>
-              ${eqDisponiveis.map(q => `<option value="${q.equipe}"${q.equipe===os.equipeDesignada?' selected':''}>${q.equipe}</option>`).join('')}
+              ${eqDisponiveis.map(q => `<option value="${esc(q.equipe)}"${q.equipe===os.equipeDesignada?' selected':''}>${esc(q.equipe)}</option>`).join('')}
             </select>
-            ${eqDisponiveis.length ? '' : `<p style="font-size:12px;color:var(--vermelho);margin-top:6px">Nenhuma equipe cadastrada para ${os.empresaDesignada||'esta empresa'}. Cadastre usuários do perfil Equipe.</p>`}
+            ${eqDisponiveis.length ? '' : `<p style="font-size:12px;color:var(--vermelho);margin-top:6px">Nenhuma equipe cadastrada para ${esc(os.empresaDesignada||'esta empresa')}. Cadastre usuários do perfil Equipe.</p>`}
             <button class="btn btn-primary" style="margin-top:10px;background:${reaberta ? 'var(--vermelho)' : '#8a5fd0'};border-color:${reaberta ? 'var(--vermelho-escuro,#991b1b)' : '#7a4fc0'}" onclick="encaminharOS('${os.id}')">${reaberta ? '🔄 Redirecionar Equipe' : (trocar ? '🔄 Trocar Equipe' : '📤 Encaminhar')}</button>
           </div>`;
       }
@@ -2074,7 +2081,7 @@ async function abrirDetalhes(id) {
         <img src="${os.fotoInicio}" style="width:100%;border-radius:var(--radius-sm);cursor:pointer;max-height:300px;object-fit:cover" onclick="verFoto('${os.fotoInicio}')" alt="Foto início">
       </div>
       <div style="display:flex;gap:12px;margin-top:8px;font-size:12px;color:var(--cinza-texto)">
-        ${os.gpsInicio ? `<span>📍 GPS: ${os.gpsInicio}</span>` : ''}
+        ${os.gpsInicio ? `<span>📍 GPS: ${esc(os.gpsInicio)}</span>` : ''}
         ${os.dataInicioServico ? `<span>📅 ${fmtDataHora(os.dataInicioServico)}</span>` : ''}
       </div>
       ${os.gpsInicio ? `<a href="https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(os.gpsInicio)}" target="_blank" class="btn btn-secondary" style="margin-top:8px;font-size:12px;text-decoration:none">🗺️ Ver no mapa (GPS da foto)</a>` : ''}
@@ -2117,7 +2124,7 @@ async function abrirDetalhes(id) {
         <img src="${os.fotoFim}" style="width:100%;border-radius:var(--radius-sm);cursor:pointer;max-height:300px;object-fit:cover" onclick="verFoto('${os.fotoFim}')" alt="Foto conclusão">
       </div>
       <div style="display:flex;gap:12px;margin-top:8px;font-size:12px;color:var(--cinza-texto)">
-        ${os.gpsFim ? `<span>📍 GPS: ${os.gpsFim}</span>` : ''}
+        ${os.gpsFim ? `<span>📍 GPS: ${esc(os.gpsFim)}</span>` : ''}
         ${os.dataFimServico ? `<span>📅 ${fmtDataHora(os.dataFimServico)}</span>` : ''}
       </div>
       ${os.gpsFim ? `<a href="https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(os.gpsFim)}" target="_blank" class="btn btn-secondary" style="margin-top:8px;font-size:12px;text-decoration:none">🗺️ Ver no mapa (GPS da foto)</a>` : ''}
@@ -2207,7 +2214,7 @@ async function abrirDetalhes(id) {
             <div class="timeline-body">
               <div class="timeline-title">${labelStatus(h.status)}</div>
               <div class="timeline-time">${fmtDataHora(h.data)}</div>
-              ${h.obs?`<div class="timeline-obs">${h.obs}</div>`:''}
+              ${h.obs?`<div class="timeline-obs">${esc(h.obs)}</div>`:''}
             </div>
           </div>`).join('')}
       </div>
@@ -2219,20 +2226,21 @@ async function abrirDetalhes(id) {
       <div style="text-align:center;padding:8px;color:var(--cinza-texto);font-size:13px">
         ${os.status==='fechada'?'✅ Esta O.S. foi fechada/concluída.':'❌ Esta O.S. foi cancelada.'}
       </div>
-    </div>` : `
+    </div>` : (podeGerenciarOS(os) ? `
     <div class="form-card">
       <div class="form-card-title">⚡ Ações rápidas</div>
       <div class="btn-row">
         <button class="btn btn-danger" onclick="mudarStatus('cancelada')">❌ Cancelar O.S.</button>
       </div>
-    </div>`}
+    </div>` : '')}
 
     <!-- EXCLUIR -->
+    ${podeGerenciarOS(os) ? `
     <div style="text-align:center;margin-top:4px">
       <button onclick="excluirOS()" style="background:none;border:none;color:var(--vermelho);font-size:12px;cursor:pointer;padding:8px">
         🗑️ Excluir esta O.S.
       </button>
-    </div>
+    </div>` : ''}
     <div style="height:8px"></div>
   `;
 }
@@ -2340,11 +2348,21 @@ async function adicionarFotoNaOS(input, tipo) {
 
 async function atualizarOS(id, body) {
   try {
+    // versão da O.S. carregada na tela: o servidor recusa (409) se ela mudou depois
+    const versao = S.osAberta && S.osAberta.id === id ? S.osAberta.versao : undefined;
     const r = await apiFetch(`/api/ordens/${id}`, {
       method: 'PUT',
-      body: JSON.stringify(body),
+      body: JSON.stringify({ ...body, versao }),
     });
-    if (!r.ok) throw new Error();
+    if (!r.ok) {
+      // 403 (sem permissão) e 409 (O.S. alterada ao mesmo tempo) têm mensagem própria
+      let msg = '';
+      try { msg = (await r.json()).erro || ''; } catch {}
+      const erro = new Error(msg);
+      erro.doServidor = true;
+      erro.status = r.status;
+      throw erro;
+    }
     const updated = await r.json();
     const idx = S.ordens.findIndex(o => o.id === id);
     if (idx >= 0) S.ordens[idx] = { ...S.ordens[idx], ...updated, fotoAbertura: undefined, fotosAbertura: undefined, fotoConclusao: undefined };
@@ -2353,7 +2371,16 @@ async function atualizarOS(id, body) {
     toast('✅ Atualizado com sucesso!');
     await abrirDetalhes(id);
   } catch (e) {
-    toast('❌ Erro ao salvar. Verifique a conexão.', 3000);
+    // falha de rede (fetch lança TypeError em inglês) mantém a mensagem genérica
+    toast(e && e.doServidor && e.message ? '❌ ' + e.message : '❌ Erro ao salvar. Verifique a conexão.', 3600);
+    // 409: a O.S. mudou desde que a tela abriu — recarrega já com a versão nova,
+    // mantendo o texto da observação que a pessoa estava escrevendo
+    if (e && e.status === 409 && S.osAberta && S.osAberta.id === id) {
+      const rascunho = (document.getElementById('novaObs') || {}).value || '';
+      await abrirDetalhes(id);
+      const campo = document.getElementById('novaObs');
+      if (campo && rascunho) campo.value = rascunho;
+    }
   }
 }
 
@@ -2414,7 +2441,7 @@ function imprimirOS() {
     const rejeitada = maxCiclo > 1 && ciclo < maxCiclo;
     const cicloTxt = (maxCiclo > 1 ? ` · Execução ${ciclo}${rejeitada ? ' (rejeitada)' : ''}` : '')
       + (f.substituida ? ' · refeita' : '');
-    const meta = [f.dataHora ? '📅 ' + fmtDataHora(f.dataHora) : '', f.gps ? '📍 ' + f.gps : '',
+    const meta = [f.dataHora ? '📅 ' + fmtDataHora(f.dataHora) : '', f.gps ? '📍 ' + e(f.gps) : '',
                   f.motivo ? '⏸️ ' + e(f.motivo) : '']
       .filter(Boolean).join(' &nbsp;·&nbsp; ');
     return `<div class="foto-bloco${(rejeitada || f.substituida) ? ' rejeitada' : ''}">
@@ -2805,7 +2832,7 @@ function renderRelatorio() {
     ${tops.map(([tipo,qtd]) => `
       <div style="margin-bottom:8px">
         <div style="display:flex;justify-content:space-between;font-size:12px">
-          <span>${tipo}</span><span style="font-weight:700">${qtd}</span>
+          <span>${esc(tipo)}</span><span style="font-weight:700">${qtd}</span>
         </div>
         ${pct(qtd)}
       </div>`).join('')}
@@ -2956,7 +2983,7 @@ function opcoesBairros(atual) {
   const nomes = (window.BAIRROS_JP || []).map(b => b.n).sort((a, b) => a.localeCompare(b, 'pt'));
   if (atual && !nomes.includes(atual)) nomes.push(atual); // preserva valor fora da lista
   nomes.sort((a, b) => a.localeCompare(b, 'pt'));
-  return nomes.map(n => `<option value="${n.replace(/"/g, '&quot;')}"${n === atual ? ' selected' : ''}>${n}</option>`).join('');
+  return nomes.map(n => `<option value="${esc(n)}"${n === atual ? ' selected' : ''}>${esc(n)}</option>`).join('');
 }
 
 async function salvarBairro(valor) {
@@ -2987,22 +3014,22 @@ function renderInfoCard(os) {
   if (!editando) {
     return `${titulo}
       <table class="info-table">
-        <tr><td>Tipo</td><td>${os.tipo||'–'}</td></tr>
-        <tr><td>Endereço</td><td>${os.endereco||'–'}</td></tr>
-        <tr><td>Bairro</td><td>
+        <tr><td>Tipo</td><td>${esc(os.tipo||'–')}</td></tr>
+        <tr><td>Endereço</td><td>${esc(os.endereco||'–')}</td></tr>
+        <tr><td>Bairro</td><td>${!podeEditarFinalizada(os) ? esc(os.bairro || '–') : `
           <select class="form-input" style="padding:6px 10px;font-size:13px;width:auto;min-width:180px" onchange="salvarBairro(this.value)">
             <option value="">— sem bairro —</option>
             ${opcoesBairros(os.bairro)}
           </select>
-          ${(!os.bairro && bairroSugeridoOS(os)) ? `<button type="button" class="btn-sugestao" onclick="salvarBairro('${bairroSugeridoOS(os).replace(/'/g,"\\'")}')">📍 Usar da coordenada: ${bairroSugeridoOS(os)}</button>` : ''}
+          ${(!os.bairro && bairroSugeridoOS(os)) ? `<button type="button" class="btn-sugestao" onclick="salvarBairro('${bairroSugeridoOS(os).replace(/'/g,"\\'")}')">📍 Usar da coordenada: ${esc(bairroSugeridoOS(os))}</button>` : ''}`}
         </td></tr>
-        ${os.referencia?`<tr><td>Referência</td><td>${os.referencia}</td></tr>`:''}
-        <tr><td>Solicitante</td><td>${os.solicitante||'–'}</td></tr>
-        ${os.empresaDesignada?`<tr><td>🏢 Empresa</td><td><strong>${os.empresaDesignada}</strong></td></tr>`:'<tr><td>🏢 Empresa</td><td style="color:var(--cinza-texto)">Não direcionada (só SEINFRA)</td></tr>'}
-        ${os.equipeDesignada?`<tr><td>👥 Equipe Designada</td><td><strong>${os.equipeDesignada}</strong></td></tr>`:''}
-        ${os.responsavel?`<tr><td>Responsável</td><td>${os.responsavel}</td></tr>`:''}
-        <tr><td>Prioridade</td><td class="prio-${os.prioridade}">${labelPrio(os.prioridade)}</td></tr>
-        ${os.tag?`<tr><td>Origem</td><td><span class="tag-pill">🏷️ ${os.tag}</span></td></tr>`:''}
+        ${os.referencia?`<tr><td>Referência</td><td>${esc(os.referencia)}</td></tr>`:''}
+        <tr><td>Solicitante</td><td>${esc(os.solicitante||'–')}</td></tr>
+        ${os.empresaDesignada?`<tr><td>🏢 Empresa</td><td><strong>${esc(os.empresaDesignada)}</strong></td></tr>`:'<tr><td>🏢 Empresa</td><td style="color:var(--cinza-texto)">Não direcionada (só SEINFRA)</td></tr>'}
+        ${os.equipeDesignada?`<tr><td>👥 Equipe Designada</td><td><strong>${esc(os.equipeDesignada)}</strong></td></tr>`:''}
+        ${os.responsavel?`<tr><td>Responsável</td><td>${esc(os.responsavel)}</td></tr>`:''}
+        <tr><td>Prioridade</td><td class="prio-${esc(os.prioridade)}">${labelPrio(os.prioridade)}</td></tr>
+        ${os.tag?`<tr><td>Origem</td><td><span class="tag-pill">🏷️ ${esc(os.tag)}</span></td></tr>`:''}
         ${os.ocorrencias>1?`<tr><td>Recorrência</td><td><span class="recorrente-pill">🔁 ${os.ocorrencias} ocorrências</span><div style="font-size:12px;color:var(--cinza-texto);margin-top:4px">Primeira ocorrência em ${fmtData(os.primeiraOcorrencia||os.criadoEm)}</div></td></tr>`:''}
         ${os.prazo?`<tr><td>Prazo</td><td>${fmtData(os.prazo)}</td></tr>`:''}
         <tr><td>Aberta em</td><td>${fmtDataHora(os.criadoEm)}</td></tr>
@@ -3010,7 +3037,7 @@ function renderInfoCard(os) {
       </table>
       ${os.descricao?`<div style="margin-top:12px;padding-top:10px;border-top:1px solid var(--cinza-bg)">
         <div style="font-size:11px;font-weight:700;color:var(--cinza-texto);margin-bottom:5px;text-transform:uppercase">Descrição</div>
-        <p style="font-size:13px;line-height:1.6">${os.descricao}</p>
+        <p style="font-size:13px;line-height:1.6">${esc(os.descricao)}</p>
       </div>`:''}`;
   }
   // modo edição (status aberta)
@@ -3050,7 +3077,7 @@ function renderInfoCard(os) {
       <button class="btn btn-secondary" style="flex:1" onclick="cancelarInfo()">Cancelar</button>
     </div>
     <table class="info-table" style="margin-top:14px">
-      ${os.tag?`<tr><td>Origem</td><td><span class="tag-pill">🏷️ ${os.tag}</span></td></tr>`:''}
+      ${os.tag?`<tr><td>Origem</td><td><span class="tag-pill">🏷️ ${esc(os.tag)}</span></td></tr>`:''}
       ${os.ocorrencias>1?`<tr><td>Recorrência</td><td><span class="recorrente-pill">🔁 ${os.ocorrencias} ocorrências</span><div style="font-size:12px;color:var(--cinza-texto);margin-top:4px">Primeira ocorrência em ${fmtData(os.primeiraOcorrencia||os.criadoEm)}</div></td></tr>`:''}
       <tr><td>Aberta em</td><td>${fmtDataHora(os.criadoEm)}</td></tr>
     </table>`;
@@ -3121,7 +3148,7 @@ function processarCSV(texto, nomeArquivo) {
 
   const idx = mapearColunas(linhas[0]);
   if (idx.endereco === undefined && idx.descricao === undefined) {
-    preview.innerHTML = `<div class="alert alert-error">❌ Não encontrei coluna de endereço nem de descrição no cabeçalho:<br><code>${linhas[0].join(' | ')}</code></div>`;
+    preview.innerHTML = `<div class="alert alert-error">❌ Não encontrei coluna de endereço nem de descrição no cabeçalho:<br><code>${esc(linhas[0].join(' | '))}</code></div>`;
     return;
   }
 
@@ -3194,11 +3221,11 @@ function processarCSV(texto, nomeArquivo) {
   }
 
   const recorrentes = csvOrdensParaImportar.filter(o => o.ocorrencias > 1).length;
-  const detectadas = Object.keys(idx).map(c => `<code>${c}</code>`).join(', ');
+  const detectadas = Object.keys(idx).map(c => `<code>${esc(c)}</code>`).join(', ');
   const amostra = csvOrdensParaImportar.slice(0, 3).map(o =>
-    `<li style="margin-bottom:4px">${o.chavePonto ? '🧭' : '📍'} ${o.endereco || '(sem endereço)'}${o.bairro ? ', ' + o.bairro : ''} — ${o.descricao.substring(0, 60)}${o.ocorrencias > 1 ? ` <strong>(🔁 ${o.ocorrencias}x)</strong>` : ''}</li>`).join('');
+    `<li style="margin-bottom:4px">${o.chavePonto ? '🧭' : '📍'} ${esc(o.endereco || '(sem endereço)')}${o.bairro ? ', ' + esc(o.bairro) : ''} — ${esc(o.descricao.substring(0, 60))}${o.ocorrencias > 1 ? ` <strong>(🔁 ${o.ocorrencias}x)</strong>` : ''}</li>`).join('');
   preview.innerHTML = `
-    <div class="alert alert-info">📄 <strong>${nomeArquivo}</strong>: ${totalLinhas} linha(s) → <strong>${csvOrdensParaImportar.length} O.S.</strong>${agrupar && totalLinhas > csvOrdensParaImportar.length ? ` (agrupadas por ponto/endereço, ${recorrentes} recorrentes)` : ''}${linhas.length - 1 - totalLinhas > 0 ? ` · ${linhas.length - 1 - totalLinhas} linha(s) sem endereço nem coordenadas ignoradas` : ''}</div>
+    <div class="alert alert-info">📄 <strong>${esc(nomeArquivo)}</strong>: ${totalLinhas} linha(s) → <strong>${csvOrdensParaImportar.length} O.S.</strong>${agrupar && totalLinhas > csvOrdensParaImportar.length ? ` (agrupadas por ponto/endereço, ${recorrentes} recorrentes)` : ''}${linhas.length - 1 - totalLinhas > 0 ? ` · ${linhas.length - 1 - totalLinhas} linha(s) sem endereço nem coordenadas ignoradas` : ''}</div>
     <div style="font-size:12px;color:var(--cinza-texto);margin-bottom:8px">Colunas reconhecidas: ${detectadas}</div>
     <ul style="font-size:12px;color:var(--cinza-texto);padding-left:16px">${amostra}</ul>`;
   btn.style.display = 'flex';
@@ -3506,11 +3533,22 @@ async function validarOS(id, aceitar) {
 }
 
 // ── HELPERS ───────────────────────────────────────────────────────────────────
+// Cancelar e excluir: só quem abre O.S. (o assistente, só as que ele abriu).
+// O servidor aplica a mesma regra; aqui só evita mostrar botão que daria 403.
+// O.S. fechada/cancelada: só o admin ainda edita (o servidor aplica a regra).
+function podeEditarFinalizada(os) {
+  return !['fechada', 'cancelada'].includes(os && os.status) || getUsuario().perfil === 'admin';
+}
+function podeGerenciarOS(os) {
+  const u = getUsuario();
+  if (u.perfil === 'admin' || u.perfil === 'seinfra') return true;
+  return u.perfil === 'assistente' && !!os && os.criadoPor === u.id;
+}
 function labelStatus(s) {
-  return { aberta:'Aberta', encaminhada:'Encaminhada', direcionada:'Direcionada', em_execucao:'Em Execução', aguardando_gestor:'Aguardando Gestor', aguardando_validacao:'Aguardando Validação', fechada:'Fechada', reaberta:'Reaberta', concluida:'Concluída', cancelada:'Cancelada' }[s] || s;
+  return { aberta:'Aberta', encaminhada:'Encaminhada', direcionada:'Direcionada', em_execucao:'Em Execução', aguardando_gestor:'Aguardando Gestor', aguardando_validacao:'Aguardando Validação', fechada:'Fechada', reaberta:'Reaberta', concluida:'Concluída', cancelada:'Cancelada' }[s] || esc(s);
 }
 function labelPrio(p) {
-  return { alta:'🔴 Alta — Urgente', media:'🟡 Média', baixa:'🟢 Baixa' }[p] || p;
+  return { alta:'🔴 Alta — Urgente', media:'🟡 Média', baixa:'🟢 Baixa' }[p] || esc(p);
 }
 function corStatus(s) {
   return { aberta:'var(--azul)', encaminhada:'#8a5fd0', direcionada:'#17a2b8', em_execucao:'var(--amarelo)', aguardando_gestor:'#8a5fd0', aguardando_validacao:'var(--laranja)', fechada:'var(--verde-medio)', reaberta:'var(--vermelho)', concluida:'var(--verde-medio)', cancelada:'var(--vermelho)' }[s] || '#888';

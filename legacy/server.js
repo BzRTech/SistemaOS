@@ -1,10 +1,17 @@
 require('dotenv').config();
+const path = require('path');
 const express = require('express');
 const cors = require('cors');
 const { Pool } = require('pg');
 const { v4: uuidv4 } = require('uuid');
 const bcrypt = require('bcryptjs');
 const jwt    = require('jsonwebtoken');
+const {
+  podeAcessarOS, motivoBloqueioEdicao, acrescentarHistorico,
+  fotoValida, fotosValidas, fotosNovasValidas, gpsValido,
+} = require('./regras');
+const ERRO_GPS_INVALIDO = 'GPS inválido: envie as coordenadas como "latitude,longitude".';
+const ERRO_FOTO_INVALIDA = 'Foto inválida: envie uma imagem (JPEG, PNG, WebP ou GIF).';
 
 const app = express();
 
@@ -21,13 +28,33 @@ const pool = new Pool({
   ssl: precisaSSL ? { rejectUnauthorized: false } : false,
 });
 
-const JWT_SECRET = process.env.JWT_SECRET || 'mude-isso-em-producao-defina-JWT_SECRET';
+// Sem JWT_SECRET definido, o segredo NÃO pode ser um valor fixo do código:
+// quem lê o repositório forjaria um token de admin. Usa um segredo aleatório
+// por processo — os logins caem a cada reinício, até a variável ser definida.
+const JWT_SECRET = process.env.JWT_SECRET || (() => {
+  console.warn('⚠  JWT_SECRET não definido: usando segredo aleatório (os logins caem a cada reinício). Defina JWT_SECRET no ambiente.');
+  return require('crypto').randomBytes(48).toString('hex');
+})();
 const JWT_EXPIRY = '8h';
 
 app.set('trust proxy', true);
 app.use(cors());
 app.use(express.json({ limit: '20mb' }));
-app.use(express.static(__dirname));
+// Só as páginas e os assets públicos. Servir a pasta inteira expunha o código
+// do servidor, package*.json e os testes.
+const ARQUIVOS_PUBLICOS = new Set([
+  'index.html', 'login.html', 'dashboard.html', 'usuarios.html', 'auditoria.html',
+  'bairros-jp.js', 'exemplo-buracos.csv',
+]);
+const estatico = express.static(__dirname, { index: false });
+app.use('/vendor', express.static(path.join(__dirname, 'vendor')));
+app.use((req, res, next) => {
+  if (req.method !== 'GET' && req.method !== 'HEAD') return next();
+  const nome = req.path === '/' ? 'index.html' : req.path.slice(1);
+  if (!ARQUIVOS_PUBLICOS.has(nome)) return next();
+  if (req.path === '/') req.url = '/index.html';
+  estatico(req, res, next);
+});
 
 // Perfis de acesso:
 //  admin      — acesso total
@@ -415,8 +442,27 @@ function mapRow(r, incluirFotos) {
     motivoPausa: (r.pausada && r.status === 'em_execucao') ? (r.motivo_pausa || null) : null,
     pausadaEm: (r.pausada && r.status === 'em_execucao') ? (r.pausada_em || null) : null,
     dataSolicitacao: r.data_solicitacao || null,
+    // a tela usa para mostrar cancelar/excluir ao assistente só nas O.S. dele
+    criadoPor: r.criado_por || null,
+    // versão da linha (xmin): a tela devolve no PUT para detectar edição sobre dado velho
+    versao: r.versao || undefined,
     fotosPdf: incluirFotos ? parseFotos(r.fotos_pdf) : undefined,
   };
+}
+
+// ─── Trava otimista ───────────────────────────────────────────────────────────
+// As ações leem a O.S., montam histórico/fotos em memória e gravam de volta.
+// Sem trava, duas requisições simultâneas (toque duplo no celular, gestor
+// validando enquanto a equipe refaz a foto) gravam uma por cima da outra.
+// O UPDATE só acontece se a linha não mudou desde a leitura: xmin é a versão
+// da linha no Postgres e muda a cada gravação. Senão, 409.
+const ERRO_CONFLITO = 'Esta O.S. acabou de ser alterada por outra ação. Recarregue a tela e tente de novo.';
+
+async function buscarOS(id) {
+  const { rows } = await pool.query(
+    'SELECT *, xmin::text AS versao FROM ordens_servico WHERE id = $1', [id]
+  );
+  return rows[0] || null;
 }
 
 // ─── Auditoria ────────────────────────────────────────────────────────────────
@@ -789,17 +835,11 @@ app.get('/api/ordens', qualquerUsuario, async (req, res) => {
 
 app.get('/api/ordens/:id', qualquerUsuario, async (req, res) => {
   try {
-    const { rows } = await pool.query('SELECT * FROM ordens_servico WHERE id = $1', [req.params.id]);
-    if (!rows.length) return res.status(404).json({ erro: 'Nao encontrada' });
-    const os = rows[0];
+    const os = await buscarOS(req.params.id);
+    if (!os) return res.status(404).json({ erro: 'Nao encontrada' });
     // Isolamento por empresa/equipe: uma empresa (ou sua equipe) só acessa as
     // próprias OS. SEINFRA/admin veem todas.
-    if (req.usuario.perfil === 'equipe' &&
-        (os.equipe_designada !== req.usuario.equipe_nome ||
-         os.empresa_designada !== req.usuario.empresa))
-      return res.status(403).json({ erro: 'Sem acesso a esta O.S.' });
-    if ((req.usuario.perfil === 'goldman' || req.usuario.perfil === 'gestor') &&
-        os.empresa_designada !== req.usuario.empresa)
+    if (!podeAcessarOS(req.usuario, os))
       return res.status(403).json({ erro: 'Sem acesso a esta O.S.' });
     res.json(mapRow(os, true));
   } catch (e) { console.error('GET /api/ordens/:id:', e.message); res.status(500).json({ erro: e.message }); }
@@ -844,7 +884,9 @@ function valoresInsert(o, numero, criadoEm, criadoPor) {
 app.post('/api/ordens', criadorOS, async (req, res) => {
   const client = await pool.connect();
   try {
-    const o = req.body;
+    const o = req.body || {};
+    if (!fotosValidas(o.fotoAbertura) || !fotosValidas(o.fotosPdf || o.fotos_pdf))
+      return res.status(400).json({ erro: ERRO_FOTO_INVALIDA });
     await client.query('BEGIN');
     await client.query('LOCK TABLE ordens_servico IN SHARE ROW EXCLUSIVE MODE');
     const ano = new Date().getFullYear();
@@ -886,6 +928,10 @@ app.post('/api/ordens/importar', criadorOS, async (req, res) => {
   if (lista.length > 2000) {
     return res.status(400).json({ erro: 'Máximo de 2000 ordens por importação' });
   }
+  if (lista.some(o => !o || typeof o !== 'object'))
+    return res.status(400).json({ erro: 'Cada item de ordens precisa ser um objeto' });
+  if (lista.some(o => !fotosValidas(o.fotoAbertura) || !fotosValidas(o.fotosPdf || o.fotos_pdf)))
+    return res.status(400).json({ erro: ERRO_FOTO_INVALIDA });
 
   const client = await pool.connect();
   try {
@@ -946,14 +992,30 @@ function validarData(v) {
 app.put('/api/ordens/:id', qualquerUsuario, async (req, res) => {
   try {
     const { id } = req.params;
-    const o = req.body;
-    const atual = await pool.query('SELECT * FROM ordens_servico WHERE id = $1', [id]);
-    if (!atual.rows.length) return res.status(404).json({ erro: 'Nao encontrada' });
-    const cur = atual.rows[0];
-    // Assistente só edita as OS que ele mesmo abriu.
-    if (req.usuario.perfil === 'assistente' && cur.criado_por !== req.usuario.id)
-      return res.status(403).json({ erro: 'Você só pode editar as O.S. que abriu.' });
+    const o = req.body || {};
+    const cur = await buscarOS(id);
+    if (!cur) return res.status(404).json({ erro: 'Nao encontrada' });
+    // Isolamento por empresa/equipe, assistente só nas próprias O.S., e nada
+    // de pular etapas do fluxo: status/empresa/equipe têm endpoints próprios.
+    if (!podeAcessarOS(req.usuario, cur))
+      return res.status(403).json({ erro: 'Sem acesso a esta O.S.' });
+    // A tela manda a versão que carregou: se a O.S. mudou depois disso, gravar
+    // por cima descartaria a observação ou voltaria o status ao valor antigo.
+    // (antes das regras de edição: o status velho da tela não é um pedido de mudança)
+    if (o.versao != null && String(o.versao) !== cur.versao)
+      return res.status(409).json({ erro: ERRO_CONFLITO });
+    const bloqueio = motivoBloqueioEdicao(req.usuario, cur, o, STATUS_VALIDOS);
+    if (bloqueio) return res.status(403).json({ erro: bloqueio });
+    if (o.prazo && !validarData(o.prazo))
+      return res.status(400).json({ erro: 'Prazo inválido' });
+    if (!fotosNovasValidas(o.fotoAbertura, parseFotos(cur.foto_abertura)) ||
+        !fotosNovasValidas(o.fotoConclusao, parseFotos(cur.foto_conclusao)))
+      return res.status(400).json({ erro: ERRO_FOTO_INVALIDA });
     const manter = (novo, antigo) => (novo !== undefined ? novo : antigo);
+    const statusFinal = manter(o.status, cur.status);
+    const historico = acrescentarHistorico(parseHistorico(cur.historico), o.historico, {
+      status: statusFinal, usuarioId: req.usuario.id,
+    });
     const fotoAbertura  = o.fotoAbertura  !== undefined ? serializarFotos(o.fotoAbertura)  : cur.foto_abertura;
     const fotoConclusao = o.fotoConclusao !== undefined ? serializarFotos(o.fotoConclusao) : cur.foto_conclusao;
     const { rows } = await pool.query(
@@ -964,10 +1026,10 @@ app.put('/api/ordens/:id', qualquerUsuario, async (req, res) => {
          prioridade = $13, prazo = $14,
          atualizado_em = NOW(), concluido_em = $15,
          empresa_designada = $17, equipe_designada = $18
-       WHERE id = $16 RETURNING *`,
-      [manter(o.status, cur.status), manter(o.responsavel, cur.responsavel),
+       WHERE id = $16 AND xmin = $19::xid RETURNING *`,
+      [statusFinal, manter(o.responsavel, cur.responsavel),
        manter(o.equipe, cur.equipe),
-       o.historico !== undefined ? JSON.stringify(o.historico) : JSON.stringify(cur.historico),
+       JSON.stringify(historico),
        fotoAbertura, fotoConclusao,
        manter(o.bairro, cur.bairro), manter(o.referencia, cur.referencia),
        manter(o.tipo, cur.tipo), manter(o.descricao, cur.descricao),
@@ -977,8 +1039,10 @@ app.put('/api/ordens/:id', qualquerUsuario, async (req, res) => {
        o.prazo !== undefined ? (o.prazo || null) : cur.prazo,
        manter(o.concluidoEm, cur.concluido_em), id,
        o.empresaDesignada !== undefined ? (o.empresaDesignada || null) : cur.empresa_designada,
-       o.equipeDesignada !== undefined ? (o.equipeDesignada || null) : cur.equipe_designada]
+       o.equipeDesignada !== undefined ? (o.equipeDesignada || null) : cur.equipe_designada,
+       cur.versao]
     );
+    if (!rows.length) return res.status(409).json({ erro: ERRO_CONFLITO });
     const alterado = rows[0];
     const mudou = {};
     for (const [campo, coluna] of [['status','status'], ['tipo','tipo'], ['descricao','descricao'],
@@ -1042,10 +1106,8 @@ app.post('/api/ordens/:id/direcionar', criadorOS, async (req, res) => {
     if (!empRows.length)
       return res.status(400).json({ erro: 'Empresa não cadastrada no sistema' });
 
-    const { rows: atual } = await pool.query('SELECT * FROM ordens_servico WHERE id = $1', [id]);
-    if (!atual.length) return res.status(404).json({ erro: 'OS não encontrada' });
-
-    const os = atual[0];
+    const os = await buscarOS(id);
+    if (!os) return res.status(404).json({ erro: 'OS não encontrada' });
     const empresaAnterior = os.empresa_designada || null;
     const empresaNova = String(empresa).trim();
 
@@ -1074,9 +1136,10 @@ app.post('/api/ordens/:id/direcionar', criadorOS, async (req, res) => {
       `UPDATE ordens_servico SET
          empresa_designada = $1, equipe_designada = NULL, status = 'encaminhada',
          historico = $2, atualizado_em = NOW()
-       WHERE id = $3 RETURNING *`,
-      [empresaNova, JSON.stringify(historico), id]
+       WHERE id = $3 AND xmin = $4::xid RETURNING *`,
+      [empresaNova, JSON.stringify(historico), id, os.versao]
     );
+    if (!rows.length) return res.status(409).json({ erro: ERRO_CONFLITO });
     auditar(req, {
       categoria: 'ordem', acao: 'os_direcionada',
       entidade: 'ordem_servico', entidadeId: id, entidadeRef: os.numero,
@@ -1101,17 +1164,15 @@ app.post('/api/ordens/:id/encaminhar', adminOuGoldman, async (req, res) => {
     if (!equipe || !EQUIPES_VALIDAS.includes(equipe))
       return res.status(400).json({ erro: 'Equipe inválida. Valores aceitos: Equipe 1 a Equipe 6' });
 
-    const { rows: atual } = await pool.query('SELECT * FROM ordens_servico WHERE id = $1', [id]);
-    if (!atual.length) return res.status(404).json({ erro: 'OS não encontrada' });
-
-    const os = atual[0];
+    const os = await buscarOS(id);
+    if (!os) return res.status(404).json({ erro: 'OS não encontrada' });
     // Só é possível definir/trocar a equipe antes do serviço começar, ou quando a
     // OS foi reaberta (rejeitada) e volta para a empresa escolher outra equipe.
     if (!['encaminhada', 'direcionada', 'reaberta'].includes(os.status))
       return res.status(400).json({ erro: 'Só é possível definir ou trocar a equipe antes do início do serviço' });
     // Goldman só encaminha OS da própria empresa e para equipes cadastradas nela
     const empresaOS = os.empresa_designada;
-    if (req.usuario.perfil === 'goldman' && req.usuario.empresa && empresaOS && req.usuario.empresa !== empresaOS)
+    if (!podeAcessarOS(req.usuario, os))
       return res.status(403).json({ erro: 'Esta OS pertence a outra empresa' });
     const { rows: eqRows } = await pool.query(
       `SELECT 1 FROM usuarios WHERE perfil = 'equipe' AND equipe_nome = $1 AND empresa = $2 AND ativo = true LIMIT 1`,
@@ -1135,9 +1196,10 @@ app.post('/api/ordens/:id/encaminhar', adminOuGoldman, async (req, res) => {
       `UPDATE ordens_servico SET
          equipe_designada = $1, status = 'direcionada',
          historico = $2, atualizado_em = NOW()
-       WHERE id = $3 RETURNING *`,
-      [equipe, JSON.stringify(historico), id]
+       WHERE id = $3 AND xmin = $4::xid RETURNING *`,
+      [equipe, JSON.stringify(historico), id, os.versao]
     );
+    if (!rows.length) return res.status(409).json({ erro: ERRO_CONFLITO });
     auditar(req, {
       categoria: 'ordem', acao: 'os_encaminhada',
       entidade: 'ordem_servico', entidadeId: id, entidadeRef: os.numero,
@@ -1157,11 +1219,11 @@ app.post('/api/ordens/:id/registrar-inicio', adminOuEquipe, async (req, res) => 
     const { foto, gps, dataHora, carimbada } = req.body;
     if (!gps || !String(gps).trim())
       return res.status(400).json({ erro: 'Foto de início precisa de GPS. Ative a localização do dispositivo e permita o acesso.' });
+    if (!gpsValido(gps)) return res.status(400).json({ erro: ERRO_GPS_INVALIDO });
+    if (foto && !fotoValida(foto)) return res.status(400).json({ erro: ERRO_FOTO_INVALIDA });
 
-    const { rows: atual } = await pool.query('SELECT * FROM ordens_servico WHERE id = $1', [id]);
-    if (!atual.length) return res.status(404).json({ erro: 'OS não encontrada' });
-
-    const os = atual[0];
+    const os = await buscarOS(id);
+    if (!os) return res.status(404).json({ erro: 'OS não encontrada' });
 
     // Só é possível iniciar uma OS já direcionada a uma equipe
     if (os.status !== 'direcionada')
@@ -1170,9 +1232,7 @@ app.post('/api/ordens/:id/registrar-inicio', adminOuEquipe, async (req, res) => 
     // Valida que a OS está designada para a equipe E empresa do usuário
     // (o nome da equipe se repete entre empresas — checar só ele permitiria
     //  que a "Equipe 1" de outra empresa manipulasse esta OS)
-    if (req.usuario.perfil === 'equipe' &&
-        (os.equipe_designada !== req.usuario.equipe_nome ||
-         os.empresa_designada !== req.usuario.empresa))
+    if (!podeAcessarOS(req.usuario, os))
       return res.status(403).json({ erro: 'Esta OS não está designada para sua equipe' });
 
     const historico = parseHistorico(os.historico);
@@ -1198,10 +1258,11 @@ app.post('/api/ordens/:id/registrar-inicio', adminOuEquipe, async (req, res) => 
          foto_inicio = $1, gps_inicio = $2, data_inicio_servico = $3,
          status = 'em_execucao', historico = $4, fotos_campo = $6,
          pausada = FALSE, motivo_pausa = NULL, pausada_em = NULL, atualizado_em = NOW()
-       WHERE id = $5 RETURNING *`,
+       WHERE id = $5 AND xmin = $7::xid RETURNING *`,
       [foto || null, gps || null, normalizarDataHora(dataHora), JSON.stringify(historico), id,
-       JSON.stringify(fotosCampo)]
+       JSON.stringify(fotosCampo), os.versao]
     );
+    if (!rows.length) return res.status(409).json({ erro: ERRO_CONFLITO });
     auditar(req, {
       categoria: 'ordem', acao: 'os_inicio_servico',
       entidade: 'ordem_servico', entidadeId: id, entidadeRef: os.numero,
@@ -1219,20 +1280,18 @@ app.post('/api/ordens/:id/registrar-fim', adminOuEquipe, async (req, res) => {
     const { foto, gps, dataHora, carimbada } = req.body;
     if (!gps || !String(gps).trim())
       return res.status(400).json({ erro: 'Foto de conclusão precisa de GPS. Ative a localização do dispositivo e permita o acesso.' });
+    if (!gpsValido(gps)) return res.status(400).json({ erro: ERRO_GPS_INVALIDO });
+    if (foto && !fotoValida(foto)) return res.status(400).json({ erro: ERRO_FOTO_INVALIDA });
 
-    const { rows: atual } = await pool.query('SELECT * FROM ordens_servico WHERE id = $1', [id]);
-    if (!atual.length) return res.status(404).json({ erro: 'OS não encontrada' });
-
-    const os = atual[0];
+    const os = await buscarOS(id);
+    if (!os) return res.status(404).json({ erro: 'OS não encontrada' });
 
     // Valida status e equipe (+ empresa: nome de equipe se repete entre empresas)
     if (os.status !== 'em_execucao')
       return res.status(400).json({ erro: 'OS precisa estar em execução para registrar fim' });
     if (os.pausada)
       return res.status(400).json({ erro: 'O serviço está pausado. Retome o serviço antes de registrar a conclusão.' });
-    if (req.usuario.perfil === 'equipe' &&
-        (os.equipe_designada !== req.usuario.equipe_nome ||
-         os.empresa_designada !== req.usuario.empresa))
+    if (!podeAcessarOS(req.usuario, os))
       return res.status(403).json({ erro: 'Esta OS não está designada para sua equipe' });
 
     const historico = parseHistorico(os.historico);
@@ -1256,10 +1315,11 @@ app.post('/api/ordens/:id/registrar-fim', adminOuEquipe, async (req, res) => {
       `UPDATE ordens_servico SET
          foto_fim = $1, gps_fim = $2, data_fim_servico = $3,
          status = 'aguardando_gestor', historico = $4, fotos_campo = $6, atualizado_em = NOW()
-       WHERE id = $5 RETURNING *`,
+       WHERE id = $5 AND xmin = $7::xid RETURNING *`,
       [foto || null, gps || null, normalizarDataHora(dataHora), JSON.stringify(historico), id,
-       JSON.stringify(fotosCampo)]
+       JSON.stringify(fotosCampo), os.versao]
     );
+    if (!rows.length) return res.status(409).json({ erro: ERRO_CONFLITO });
     auditar(req, {
       categoria: 'ordem', acao: 'os_fim_servico',
       entidade: 'ordem_servico', entidadeId: id, entidadeRef: os.numero,
@@ -1282,18 +1342,17 @@ async function registrarPausaOuRetomada(req, res, pausar) {
     const { foto, gps, dataHora, carimbada } = req.body;
     const motivo = String(req.body.motivo || '').trim().slice(0, 500);
     if (!foto) return res.status(400).json({ erro: `Tire a foto da ${rotulo} do serviço` });
+    if (foto && !fotoValida(foto)) return res.status(400).json({ erro: ERRO_FOTO_INVALIDA });
     if (!gps || !String(gps).trim())
       return res.status(400).json({ erro: `Foto de ${rotulo} precisa de GPS. Ative a localização do dispositivo e permita o acesso.` });
+    if (!gpsValido(gps)) return res.status(400).json({ erro: ERRO_GPS_INVALIDO });
     if (pausar && !motivo)
       return res.status(400).json({ erro: 'Informe o motivo da pausa' });
 
-    const { rows: atual } = await pool.query('SELECT * FROM ordens_servico WHERE id = $1', [id]);
-    if (!atual.length) return res.status(404).json({ erro: 'OS não encontrada' });
-    const os = atual[0];
+    const os = await buscarOS(id);
+    if (!os) return res.status(404).json({ erro: 'OS não encontrada' });
 
-    if (req.usuario.perfil === 'equipe' &&
-        (os.equipe_designada !== req.usuario.equipe_nome ||
-         os.empresa_designada !== req.usuario.empresa))
+    if (!podeAcessarOS(req.usuario, os))
       return res.status(403).json({ erro: 'Esta OS não está designada para sua equipe' });
     if (os.status !== 'em_execucao')
       return res.status(400).json({ erro: `OS precisa estar em execução para registrar ${rotulo}` });
@@ -1328,10 +1387,11 @@ async function registrarPausaOuRetomada(req, res, pausar) {
       `UPDATE ordens_servico SET
          pausada = $1, motivo_pausa = $2, pausada_em = $3,
          historico = $4, fotos_campo = $6, atualizado_em = NOW()
-       WHERE id = $5 RETURNING *`,
+       WHERE id = $5 AND xmin = $7::xid RETURNING *`,
       [pausar, pausar ? motivo : null, pausar ? dh : null,
-       JSON.stringify(historico), id, JSON.stringify(fotosCampo)]
+       JSON.stringify(historico), id, JSON.stringify(fotosCampo), os.versao]
     );
+    if (!rows.length) return res.status(409).json({ erro: ERRO_CONFLITO });
     auditar(req, {
       categoria: 'ordem', acao: pausar ? 'os_servico_pausado' : 'os_servico_retomado',
       entidade: 'ordem_servico', entidadeId: id, entidadeRef: os.numero,
@@ -1357,17 +1417,16 @@ app.post('/api/ordens/:id/atualizar-foto', adminOuEquipe, async (req, res) => {
     if (tipo !== 'inicio' && tipo !== 'fim')
       return res.status(400).json({ erro: 'Tipo inválido (use inicio ou fim)' });
     if (!foto) return res.status(400).json({ erro: 'Foto não informada' });
+    if (foto && !fotoValida(foto)) return res.status(400).json({ erro: ERRO_FOTO_INVALIDA });
     if (!gps || !String(gps).trim())
       return res.status(400).json({ erro: 'A foto precisa de GPS. Ative a localização do dispositivo e permita o acesso.' });
+    if (!gpsValido(gps)) return res.status(400).json({ erro: ERRO_GPS_INVALIDO });
 
-    const { rows: atual } = await pool.query('SELECT * FROM ordens_servico WHERE id = $1', [id]);
-    if (!atual.length) return res.status(404).json({ erro: 'OS não encontrada' });
-    const os = atual[0];
+    const os = await buscarOS(id);
+    if (!os) return res.status(404).json({ erro: 'OS não encontrada' });
 
     // Isolamento: equipe só mexe na própria OS (equipe + empresa)
-    if (req.usuario.perfil === 'equipe' &&
-        (os.equipe_designada !== req.usuario.equipe_nome ||
-         os.empresa_designada !== req.usuario.empresa))
+    if (!podeAcessarOS(req.usuario, os))
       return res.status(403).json({ erro: 'Esta OS não está designada para sua equipe' });
 
     // Só permite trocar enquanto a OS não foi fechada/cancelada
@@ -1411,9 +1470,11 @@ app.post('/api/ordens/:id/atualizar-foto', adminOuEquipe, async (req, res) => {
       : 'foto_fim = $1, gps_fim = $2, data_fim_servico = $3';
     const { rows } = await pool.query(
       `UPDATE ordens_servico SET ${campos}, historico = $4, fotos_campo = $6, atualizado_em = NOW()
-       WHERE id = $5 RETURNING *`,
-      [foto, gps, normalizarDataHora(dataHora), JSON.stringify(historico), id, JSON.stringify(fotosCampo)]
+       WHERE id = $5 AND xmin = $7::xid RETURNING *`,
+      [foto, gps, normalizarDataHora(dataHora), JSON.stringify(historico), id, JSON.stringify(fotosCampo),
+       os.versao]
     );
+    if (!rows.length) return res.status(409).json({ erro: ERRO_CONFLITO });
     auditar(req, {
       categoria: 'ordem', acao: 'os_foto_refeita',
       entidade: 'ordem_servico', entidadeId: id, entidadeRef: os.numero,
@@ -1434,17 +1495,20 @@ app.post('/api/ordens/:id/atualizar-foto', adminOuEquipe, async (req, res) => {
 app.post('/api/ordens/:id/validar', validadores, async (req, res) => {
   try {
     const { id } = req.params;
-    const { aceitar, motivo } = req.body;
+    // aceitar precisa ser booleano: "false"/"true" em string ou ausente não
+    // podem nem fechar nem reabrir a O.S. por engano
+    if (typeof req.body.aceitar !== 'boolean')
+      return res.status(400).json({ erro: 'Informe aceitar: true ou false' });
+    const aceitar = req.body.aceitar;
+    const motivo = typeof req.body.motivo === 'string' ? req.body.motivo.trim().slice(0, 500) : '';
 
-    const { rows: atual } = await pool.query('SELECT * FROM ordens_servico WHERE id = $1', [id]);
-    if (!atual.length) return res.status(404).json({ erro: 'OS não encontrada' });
-
-    const os = atual[0];
+    const os = await buscarOS(id);
+    if (!os) return res.status(404).json({ erro: 'OS não encontrada' });
     const perfil = req.usuario.perfil;
     const historico = parseHistorico(os.historico);
     const agora = new Date().toISOString();
 
-    const rejeitar = () => {
+    const rejeitar = async () => {
       const motivoRejeicao = motivo || 'Sem motivo informado';
       historico.push({
         status: 'reaberta',
@@ -1452,28 +1516,29 @@ app.post('/api/ordens/:id/validar', validadores, async (req, res) => {
         obs: `OS rejeitada por ${req.usuario.nome} (${perfil}): ${motivoRejeicao}`,
         usuario: req.usuario.id,
       });
+      // Volta para a empresa escolher a equipe — mantém a empresa, zera a equipe.
+      const { rows } = await pool.query(
+        `UPDATE ordens_servico SET
+           status = 'reaberta', motivo_rejeicao = $1, equipe_designada = NULL,
+           historico = $2, atualizado_em = NOW()
+         WHERE id = $3 AND xmin = $4::xid RETURNING *`,
+        [motivoRejeicao, JSON.stringify(historico), id, os.versao]
+      );
+      if (!rows.length) return res.status(409).json({ erro: ERRO_CONFLITO });
       auditar(req, {
         categoria: 'ordem', acao: 'os_rejeitada',
         entidade: 'ordem_servico', entidadeId: id, entidadeRef: os.numero,
         descricao: `Rejeitou a O.S. ${os.numero}: ${motivoRejeicao}`,
         detalhe: { motivo: motivoRejeicao, statusAnterior: os.status, empresa: os.empresa_designada, equipe: os.equipe_designada },
       });
-      // Volta para a empresa escolher a equipe — mantém a empresa, zera a equipe.
-      return pool.query(
-        `UPDATE ordens_servico SET
-           status = 'reaberta', motivo_rejeicao = $1, equipe_designada = NULL,
-           historico = $2, atualizado_em = NOW()
-         WHERE id = $3 RETURNING *`,
-        [motivoRejeicao, JSON.stringify(historico), id]
-      );
+      return res.json(mapRow(rows[0], true));
     };
 
     // ── Etapa 1: validação do gestor da empresa ──
     if (os.status === 'aguardando_gestor') {
       if (perfil === 'seinfra')
         return res.status(400).json({ erro: 'Esta O.S. ainda aguarda a validação do gestor da empresa.' });
-      if (perfil === 'gestor' && req.usuario.empresa && os.empresa_designada &&
-          req.usuario.empresa !== os.empresa_designada)
+      if (!podeAcessarOS(req.usuario, os))
         return res.status(403).json({ erro: 'Esta O.S. pertence a outra empresa.' });
 
       if (aceitar) {
@@ -1490,9 +1555,10 @@ app.post('/api/ordens/:id/validar', validadores, async (req, res) => {
              validado_gestor_por = $1, validado_gestor_em = NOW(),
              validado_por = $1, validado_em = NOW(), concluido_em = NOW(),
              historico = $2, atualizado_em = NOW()
-           WHERE id = $3 RETURNING *`,
-          [req.usuario.id, JSON.stringify(historico), id]
+           WHERE id = $3 AND xmin = $4::xid RETURNING *`,
+          [req.usuario.id, JSON.stringify(historico), id, os.versao]
         );
+        if (!rows.length) return res.status(409).json({ erro: ERRO_CONFLITO });
         auditar(req, {
           categoria: 'ordem', acao: 'os_validada',
           entidade: 'ordem_servico', entidadeId: id, entidadeRef: os.numero,
@@ -1501,8 +1567,7 @@ app.post('/api/ordens/:id/validar', validadores, async (req, res) => {
         });
         return res.json(mapRow(rows[0], true));
       }
-      const { rows } = await rejeitar();
-      return res.json(mapRow(rows[0], true));
+      return await rejeitar();
     }
 
     // ── Etapa 2: validação final da SEINFRA ──
@@ -1521,9 +1586,10 @@ app.post('/api/ordens/:id/validar', validadores, async (req, res) => {
           `UPDATE ordens_servico SET
              status = 'fechada', validado_por = $1, validado_em = NOW(),
              historico = $2, atualizado_em = NOW(), concluido_em = NOW()
-           WHERE id = $3 RETURNING *`,
-          [req.usuario.id, JSON.stringify(historico), id]
+           WHERE id = $3 AND xmin = $4::xid RETURNING *`,
+          [req.usuario.id, JSON.stringify(historico), id, os.versao]
         );
+        if (!rows.length) return res.status(409).json({ erro: ERRO_CONFLITO });
         auditar(req, {
           categoria: 'ordem', acao: 'os_validada',
           entidade: 'ordem_servico', entidadeId: id, entidadeRef: os.numero,
@@ -1532,8 +1598,7 @@ app.post('/api/ordens/:id/validar', validadores, async (req, res) => {
         });
         return res.json(mapRow(rows[0], true));
       }
-      const { rows } = await rejeitar();
-      return res.json(mapRow(rows[0], true));
+      return await rejeitar();
     }
 
     return res.status(400).json({ erro: 'Esta O.S. não está em fase de validação.' });
@@ -1817,10 +1882,17 @@ app.post('/api/protocolos/importar-pdf', criadorOS, async (req, res) => {
 });
 // ─── fim Protocolo SEN ─────────────────────────────────────────────────────────
 
-const PORT = process.env.PORT || 3000;
-iniciarBanco().then(() => {
-  app.listen(PORT, () => console.log('Servidor rodando na porta ' + PORT));
-}).catch(err => {
-  console.error('Erro ao conectar no banco:', err.message);
-  process.exit(1);
-});
+// Exportado para os testes de integração (legacy/test), que sobem o app numa
+// porta efêmera contra um banco de teste. Em produção (`node legacy/server.js`)
+// o arquivo é o ponto de entrada e abre a porta normalmente.
+module.exports = { app, pool, iniciarBanco, JWT_SECRET };
+
+if (require.main === module) {
+  const PORT = process.env.PORT || 3000;
+  iniciarBanco().then(() => {
+    app.listen(PORT, () => console.log('Servidor rodando na porta ' + PORT));
+  }).catch(err => {
+    console.error('Erro ao conectar no banco:', err.message);
+    process.exit(1);
+  });
+}
