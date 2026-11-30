@@ -1006,6 +1006,8 @@ app.put('/api/ordens/:id', qualquerUsuario, async (req, res) => {
       return res.status(409).json({ erro: ERRO_CONFLITO });
     const bloqueio = motivoBloqueioEdicao(req.usuario, cur, o, STATUS_VALIDOS);
     if (bloqueio) return res.status(403).json({ erro: bloqueio });
+    if (o.prazo && !validarData(o.prazo))
+      return res.status(400).json({ erro: 'Prazo inválido' });
     if (!fotosNovasValidas(o.fotoAbertura, parseFotos(cur.foto_abertura)) ||
         !fotosNovasValidas(o.fotoConclusao, parseFotos(cur.foto_conclusao)))
       return res.status(400).json({ erro: ERRO_FOTO_INVALIDA });
@@ -1493,7 +1495,9 @@ app.post('/api/ordens/:id/atualizar-foto', adminOuEquipe, async (req, res) => {
 app.post('/api/ordens/:id/validar', validadores, async (req, res) => {
   try {
     const { id } = req.params;
-    const { aceitar, motivo } = req.body;
+    // só true aceita: "false" (string) não pode fechar a O.S.
+    const aceitar = req.body.aceitar === true;
+    const motivo = typeof req.body.motivo === 'string' ? req.body.motivo.trim().slice(0, 500) : '';
 
     const os = await buscarOS(id);
     if (!os) return res.status(404).json({ erro: 'OS não encontrada' });

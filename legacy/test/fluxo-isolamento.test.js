@@ -58,3 +58,35 @@ describe('isolamento nas ações do fluxo', { skip: !temBanco && 'defina TEST_DA
     assert.equal(r.status, 403);
   });
 });
+
+// Entradas da API com tipo inesperado (chamadas diretas, fora da tela).
+describe('entradas com tipo inesperado', { skip: !temBanco && 'defina TEST_DATABASE_URL' }, () => {
+  let t, gestor, seinfra;
+  before(async () => {
+    t = await subirServidor();
+    gestor = await t.criarUsuario('gestor', { empresa: 'Empresa A' });
+    seinfra = await t.criarUsuario('seinfra');
+  });
+  after(async () => { if (t) await t.fechar(); });
+
+  test('aceitar:"false" (string) não fecha a O.S.', async () => {
+    const id = await t.criarOS({ status: 'aguardando_gestor', empresa: 'Empresa A', equipe: 'Equipe 1' });
+    const r = await t.api('POST', `/api/ordens/${id}/validar`, gestor.token, { aceitar: 'false', motivo: 'refazer' });
+    assert.equal(r.status, 200);
+    assert.equal((await t.lerOS(id)).status, 'reaberta');
+  });
+
+  test('motivo da rejeição é gravado como texto', async () => {
+    const id = await t.criarOS({ status: 'aguardando_gestor', empresa: 'Empresa A', equipe: 'Equipe 1' });
+    await t.api('POST', `/api/ordens/${id}/validar`, gestor.token, { aceitar: false, motivo: { a: 1 } });
+    const os = await t.lerOS(id);
+    assert.equal(typeof os.motivo_rejeicao, 'string');
+    assert.ok(!os.motivo_rejeicao.startsWith('{'));
+  });
+
+  test('prazo inválido → 400, não 500', async () => {
+    const id = await t.criarOS({ status: 'aberta' });
+    const r = await t.api('PUT', `/api/ordens/${id}`, seinfra.token, { prazo: 'amanhã' });
+    assert.equal(r.status, 400);
+  });
+});

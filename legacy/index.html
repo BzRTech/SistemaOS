@@ -2360,6 +2360,7 @@ async function atualizarOS(id, body) {
       try { msg = (await r.json()).erro || ''; } catch {}
       const erro = new Error(msg);
       erro.doServidor = true;
+      erro.status = r.status;
       throw erro;
     }
     const updated = await r.json();
@@ -2372,6 +2373,14 @@ async function atualizarOS(id, body) {
   } catch (e) {
     // falha de rede (fetch lança TypeError em inglês) mantém a mensagem genérica
     toast(e && e.doServidor && e.message ? '❌ ' + e.message : '❌ Erro ao salvar. Verifique a conexão.', 3600);
+    // 409: a O.S. mudou desde que a tela abriu — recarrega já com a versão nova,
+    // mantendo o texto da observação que a pessoa estava escrevendo
+    if (e && e.status === 409 && S.osAberta && S.osAberta.id === id) {
+      const rascunho = (document.getElementById('novaObs') || {}).value || '';
+      await abrirDetalhes(id);
+      const campo = document.getElementById('novaObs');
+      if (campo && rascunho) campo.value = rascunho;
+    }
   }
 }
 
