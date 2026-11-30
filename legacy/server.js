@@ -1,4 +1,5 @@
 require('dotenv').config();
+const path = require('path');
 const express = require('express');
 const cors = require('cors');
 const { Pool } = require('pg');
@@ -25,13 +26,33 @@ const pool = new Pool({
   ssl: precisaSSL ? { rejectUnauthorized: false } : false,
 });
 
-const JWT_SECRET = process.env.JWT_SECRET || 'mude-isso-em-producao-defina-JWT_SECRET';
+// Sem JWT_SECRET definido, o segredo NÃO pode ser um valor fixo do código:
+// quem lê o repositório forjaria um token de admin. Usa um segredo aleatório
+// por processo — os logins caem a cada reinício, até a variável ser definida.
+const JWT_SECRET = process.env.JWT_SECRET || (() => {
+  console.warn('⚠  JWT_SECRET não definido: usando segredo aleatório (os logins caem a cada reinício). Defina JWT_SECRET no ambiente.');
+  return require('crypto').randomBytes(48).toString('hex');
+})();
 const JWT_EXPIRY = '8h';
 
 app.set('trust proxy', true);
 app.use(cors());
 app.use(express.json({ limit: '20mb' }));
-app.use(express.static(__dirname));
+// Só as páginas e os assets públicos. Servir a pasta inteira expunha o código
+// do servidor, package*.json e os testes.
+const ARQUIVOS_PUBLICOS = new Set([
+  'index.html', 'login.html', 'dashboard.html', 'usuarios.html', 'auditoria.html',
+  'bairros-jp.js', 'exemplo-buracos.csv',
+]);
+const estatico = express.static(__dirname, { index: false });
+app.use('/vendor', express.static(path.join(__dirname, 'vendor')));
+app.use((req, res, next) => {
+  if (req.method !== 'GET' && req.method !== 'HEAD') return next();
+  const nome = req.path === '/' ? 'index.html' : req.path.slice(1);
+  if (!ARQUIVOS_PUBLICOS.has(nome)) return next();
+  if (req.path === '/') req.url = '/index.html';
+  estatico(req, res, next);
+});
 
 // Perfis de acesso:
 //  admin      — acesso total

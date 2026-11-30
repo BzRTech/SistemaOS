@@ -11,10 +11,12 @@ const temBanco = !!TEST_DATABASE_URL;
 const FOTO = 'data:image/jpeg;base64,' + Buffer.alloc(64, 7).toString('base64');
 const GPS = '-7.115000,-34.863000';
 
-async function subirServidor() {
+// opcoes.semJwtSecret: sobe o servidor sem JWT_SECRET no ambiente.
+async function subirServidor(opcoes = {}) {
   process.env.DATABASE_URL = TEST_DATABASE_URL;
-  process.env.JWT_SECRET = process.env.JWT_SECRET || 'segredo-de-teste';
-  const { app, pool, iniciarBanco } = require('../server.js');
+  if (opcoes.semJwtSecret) delete process.env.JWT_SECRET;
+  else process.env.JWT_SECRET = process.env.JWT_SECRET || 'segredo-de-teste';
+  const { app, pool, iniciarBanco, JWT_SECRET } = require('../server.js');
   await pool.query('DROP TABLE IF EXISTS ordens_servico, usuarios, auditoria CASCADE');
   await iniciarBanco();
   await pool.query('DELETE FROM usuarios'); // remove o admin criado pelo seed
@@ -33,7 +35,7 @@ async function subirServidor() {
       [id, extra.nome || `${perfil} ${id.slice(0, 4)}`, `${id}@teste.local`, perfil,
        extra.equipe_nome || null, extra.empresa || null]
     );
-    const token = jwt.sign({ sub: id, perfil }, process.env.JWT_SECRET, { expiresIn: '1h' });
+    const token = jwt.sign({ sub: id, perfil }, JWT_SECRET, { expiresIn: '1h' });
     return { id, token };
   }
 
