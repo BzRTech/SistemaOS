@@ -73,6 +73,15 @@ describe('endpoints recusam foto que não é imagem', { skip: !temBanco && 'defi
     assert.equal((await t.lerOS(exe)).status, 'em_execucao');
   });
 
+  test('rotas de campo recebem UMA foto: lista é recusada', async () => {
+    const dir = await t.criarOS({ status: 'direcionada', empresa: 'Empresa A', equipe: 'Equipe 1' });
+    assert.equal((await t.api('POST', `/api/ordens/${dir}/registrar-inicio`, equipe.token, { foto: [FOTO, FOTO], gps: GPS })).status, 400);
+    const exe = await t.criarOS({ status: 'em_execucao', empresa: 'Empresa A', equipe: 'Equipe 1' });
+    assert.equal((await t.api('POST', `/api/ordens/${exe}/pausar`, equipe.token, { foto: [FOTO], gps: GPS, motivo: 'chuva' })).status, 400);
+    assert.equal((await t.api('POST', `/api/ordens/${exe}/atualizar-foto`, equipe.token, { tipo: 'inicio', foto: [FOTO, FOTO], gps: GPS })).status, 400);
+    assert.equal((await t.api('POST', `/api/ordens/${exe}/registrar-fim`, equipe.token, { foto: [FOTO, FOTO], gps: GPS })).status, 400);
+  });
+
   test('fluxo de campo com fotos válidas continua funcionando', async () => {
     const id = await t.criarOS({ status: 'direcionada', empresa: 'Empresa A', equipe: 'Equipe 1' });
     assert.equal((await t.api('POST', `/api/ordens/${id}/registrar-inicio`, equipe.token, { foto: FOTO, gps: GPS })).status, 200);
@@ -84,15 +93,8 @@ describe('endpoints recusam foto que não é imagem', { skip: !temBanco && 'defi
 });
 
 // O GPS também é exibido na tela e na impressão: só aceita "lat,lng".
-describe('gps', { skip: !temBanco && 'defina TEST_DATABASE_URL' }, () => {
+describe('gpsValido', () => {
   const { gpsValido } = require('../regras');
-  let t, equipe;
-  before(async () => {
-    t = await subirServidor();
-    equipe = await t.criarUsuario('equipe', { empresa: 'Empresa A', equipe_nome: 'Equipe 1' });
-  });
-  after(async () => { if (t) await t.fechar(); });
-
   test('gpsValido aceita coordenadas e recusa o resto', () => {
     assert.equal(gpsValido('-7.115000,-34.863000'), true);
     assert.equal(gpsValido('-7.1, -34.8'), true);
@@ -100,6 +102,15 @@ describe('gps', { skip: !temBanco && 'defina TEST_DATABASE_URL' }, () => {
       assert.equal(gpsValido(v), false, String(v));
     }
   });
+});
+
+describe('gps', { skip: !temBanco && 'defina TEST_DATABASE_URL' }, () => {
+  let t, equipe;
+  before(async () => {
+    t = await subirServidor();
+    equipe = await t.criarUsuario('equipe', { empresa: 'Empresa A', equipe_nome: 'Equipe 1' });
+  });
+  after(async () => { if (t) await t.fechar(); });
 
   test('início, fim, pausa e troca de foto com GPS malicioso → 400', async () => {
     const ruim = '<img src=x onerror=alert(1)>';

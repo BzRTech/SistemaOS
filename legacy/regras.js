@@ -119,6 +119,5 @@ function fotosNovasValidas(enviadas, existentes) {
 }
 
 module.exports = {
-  STATUS_CANCELADA, PERFIS_CRIADORES,
   podeAcessarOS, motivoBloqueioEdicao, acrescentarHistorico, fotoValida, fotosValidas, fotosNovasValidas, gpsValido,
 };

@@ -1872,8 +1872,10 @@ async function importarProtocoloPDF(input) {
           await page.render({ canvasContext: canvas.getContext('2d'), viewport: vp }).promise;
           // toDataURL devolve "data:," quando a exportação falha — o servidor recusaria a O.S.
           const saida = canvas.toDataURL('image/jpeg', 0.78);
-          if (/^data:image\/(jpeg|png);base64,/.test(saida) && saida.length >= 1024) S.fotosPdf.push(saida);
-          fotosExtraidas++;
+          if (/^data:image\/(jpeg|png);base64,/.test(saida) && saida.length >= 1024) {
+            S.fotosPdf.push(saida);
+            fotosExtraidas++;
+          }
         }
         if (fotosExtraidas > 0) {
           renderGridFotos('previewFotosPdf', S.fotosPdf, 'removerFotoPdf', 'verFotoPdf');
@@ -2356,7 +2358,9 @@ async function atualizarOS(id, body) {
       // 403 (sem permissão) e 409 (O.S. alterada ao mesmo tempo) têm mensagem própria
       let msg = '';
       try { msg = (await r.json()).erro || ''; } catch {}
-      throw new Error(msg);
+      const erro = new Error(msg);
+      erro.doServidor = true;
+      throw erro;
     }
     const updated = await r.json();
     const idx = S.ordens.findIndex(o => o.id === id);
@@ -2366,7 +2370,8 @@ async function atualizarOS(id, body) {
     toast('✅ Atualizado com sucesso!');
     await abrirDetalhes(id);
   } catch (e) {
-    toast(e && e.message ? '❌ ' + e.message : '❌ Erro ao salvar. Verifique a conexão.', 3600);
+    // falha de rede (fetch lança TypeError em inglês) mantém a mensagem genérica
+    toast(e && e.doServidor && e.message ? '❌ ' + e.message : '❌ Erro ao salvar. Verifique a conexão.', 3600);
   }
 }
 

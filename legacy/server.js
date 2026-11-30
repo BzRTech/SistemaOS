@@ -7,10 +7,11 @@ const { v4: uuidv4 } = require('uuid');
 const bcrypt = require('bcryptjs');
 const jwt    = require('jsonwebtoken');
 const {
-  podeAcessarOS, motivoBloqueioEdicao, acrescentarHistorico, fotosValidas, fotosNovasValidas, gpsValido,
+  podeAcessarOS, motivoBloqueioEdicao, acrescentarHistorico,
+  fotoValida, fotosValidas, fotosNovasValidas, gpsValido,
 } = require('./regras');
 const ERRO_GPS_INVALIDO = 'GPS inválido: envie as coordenadas como "latitude,longitude".';
-const ERRO_FOTO_INVALIDA = 'Foto inválida: envie uma imagem (JPEG ou PNG).';
+const ERRO_FOTO_INVALIDA = 'Foto inválida: envie uma imagem (JPEG, PNG, WebP ou GIF).';
 
 const app = express();
 
@@ -1217,7 +1218,7 @@ app.post('/api/ordens/:id/registrar-inicio', adminOuEquipe, async (req, res) => 
     if (!gps || !String(gps).trim())
       return res.status(400).json({ erro: 'Foto de início precisa de GPS. Ative a localização do dispositivo e permita o acesso.' });
     if (!gpsValido(gps)) return res.status(400).json({ erro: ERRO_GPS_INVALIDO });
-    if (!fotosValidas(foto)) return res.status(400).json({ erro: ERRO_FOTO_INVALIDA });
+    if (foto && !fotoValida(foto)) return res.status(400).json({ erro: ERRO_FOTO_INVALIDA });
 
     const os = await buscarOS(id);
     if (!os) return res.status(404).json({ erro: 'OS não encontrada' });
@@ -1278,7 +1279,7 @@ app.post('/api/ordens/:id/registrar-fim', adminOuEquipe, async (req, res) => {
     if (!gps || !String(gps).trim())
       return res.status(400).json({ erro: 'Foto de conclusão precisa de GPS. Ative a localização do dispositivo e permita o acesso.' });
     if (!gpsValido(gps)) return res.status(400).json({ erro: ERRO_GPS_INVALIDO });
-    if (!fotosValidas(foto)) return res.status(400).json({ erro: ERRO_FOTO_INVALIDA });
+    if (foto && !fotoValida(foto)) return res.status(400).json({ erro: ERRO_FOTO_INVALIDA });
 
     const os = await buscarOS(id);
     if (!os) return res.status(404).json({ erro: 'OS não encontrada' });
@@ -1339,7 +1340,7 @@ async function registrarPausaOuRetomada(req, res, pausar) {
     const { foto, gps, dataHora, carimbada } = req.body;
     const motivo = String(req.body.motivo || '').trim().slice(0, 500);
     if (!foto) return res.status(400).json({ erro: `Tire a foto da ${rotulo} do serviço` });
-    if (!fotosValidas(foto)) return res.status(400).json({ erro: ERRO_FOTO_INVALIDA });
+    if (foto && !fotoValida(foto)) return res.status(400).json({ erro: ERRO_FOTO_INVALIDA });
     if (!gps || !String(gps).trim())
       return res.status(400).json({ erro: `Foto de ${rotulo} precisa de GPS. Ative a localização do dispositivo e permita o acesso.` });
     if (!gpsValido(gps)) return res.status(400).json({ erro: ERRO_GPS_INVALIDO });
@@ -1414,7 +1415,7 @@ app.post('/api/ordens/:id/atualizar-foto', adminOuEquipe, async (req, res) => {
     if (tipo !== 'inicio' && tipo !== 'fim')
       return res.status(400).json({ erro: 'Tipo inválido (use inicio ou fim)' });
     if (!foto) return res.status(400).json({ erro: 'Foto não informada' });
-    if (!fotosValidas(foto)) return res.status(400).json({ erro: ERRO_FOTO_INVALIDA });
+    if (foto && !fotoValida(foto)) return res.status(400).json({ erro: ERRO_FOTO_INVALIDA });
     if (!gps || !String(gps).trim())
       return res.status(400).json({ erro: 'A foto precisa de GPS. Ative a localização do dispositivo e permita o acesso.' });
     if (!gpsValido(gps)) return res.status(400).json({ erro: ERRO_GPS_INVALIDO });
