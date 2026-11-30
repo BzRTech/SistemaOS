@@ -5,6 +5,9 @@ const { Pool } = require('pg');
 const { v4: uuidv4 } = require('uuid');
 const bcrypt = require('bcryptjs');
 const jwt    = require('jsonwebtoken');
+const {
+  podeAcessarOS, motivoBloqueioEdicao, acrescentarHistorico, fotosValidas,
+} = require('./regras');
 
 const app = express();
 
@@ -950,10 +953,15 @@ app.put('/api/ordens/:id', qualquerUsuario, async (req, res) => {
     const atual = await pool.query('SELECT * FROM ordens_servico WHERE id = $1', [id]);
     if (!atual.rows.length) return res.status(404).json({ erro: 'Nao encontrada' });
     const cur = atual.rows[0];
-    // Assistente só edita as OS que ele mesmo abriu.
-    if (req.usuario.perfil === 'assistente' && cur.criado_por !== req.usuario.id)
-      return res.status(403).json({ erro: 'Você só pode editar as O.S. que abriu.' });
+    // Isolamento por empresa/equipe, assistente só nas próprias O.S., e nada
+    // de pular etapas do fluxo: status/empresa/equipe têm endpoints próprios.
+    const bloqueio = motivoBloqueioEdicao(req.usuario, cur, o, STATUS_VALIDOS);
+    if (bloqueio) return res.status(403).json({ erro: bloqueio });
     const manter = (novo, antigo) => (novo !== undefined ? novo : antigo);
+    const statusFinal = manter(o.status, cur.status);
+    const historico = acrescentarHistorico(parseHistorico(cur.historico), o.historico, {
+      status: statusFinal, usuarioId: req.usuario.id,
+    });
     const fotoAbertura  = o.fotoAbertura  !== undefined ? serializarFotos(o.fotoAbertura)  : cur.foto_abertura;
     const fotoConclusao = o.fotoConclusao !== undefined ? serializarFotos(o.fotoConclusao) : cur.foto_conclusao;
     const { rows } = await pool.query(
@@ -965,9 +973,9 @@ app.put('/api/ordens/:id', qualquerUsuario, async (req, res) => {
          atualizado_em = NOW(), concluido_em = $15,
          empresa_designada = $17, equipe_designada = $18
        WHERE id = $16 RETURNING *`,
-      [manter(o.status, cur.status), manter(o.responsavel, cur.responsavel),
+      [statusFinal, manter(o.responsavel, cur.responsavel),
        manter(o.equipe, cur.equipe),
-       o.historico !== undefined ? JSON.stringify(o.historico) : JSON.stringify(cur.historico),
+       JSON.stringify(historico),
        fotoAbertura, fotoConclusao,
        manter(o.bairro, cur.bairro), manter(o.referencia, cur.referencia),
        manter(o.tipo, cur.tipo), manter(o.descricao, cur.descricao),
@@ -1817,10 +1825,17 @@ app.post('/api/protocolos/importar-pdf', criadorOS, async (req, res) => {
 });
 // ─── fim Protocolo SEN ─────────────────────────────────────────────────────────
 
-const PORT = process.env.PORT || 3000;
-iniciarBanco().then(() => {
-  app.listen(PORT, () => console.log('Servidor rodando na porta ' + PORT));
-}).catch(err => {
-  console.error('Erro ao conectar no banco:', err.message);
-  process.exit(1);
-});
+// Exportado para os testes de integração (legacy/test), que sobem o app numa
+// porta efêmera contra um banco de teste. Em produção (`node legacy/server.js`)
+// o arquivo é o ponto de entrada e abre a porta normalmente.
+module.exports = { app, pool, iniciarBanco, JWT_SECRET };
+
+if (require.main === module) {
+  const PORT = process.env.PORT || 3000;
+  iniciarBanco().then(() => {
+    app.listen(PORT, () => console.log('Servidor rodando na porta ' + PORT));
+  }).catch(err => {
+    console.error('Erro ao conectar no banco:', err.message);
+    process.exit(1);
+  });
+}
