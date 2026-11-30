@@ -8,6 +8,7 @@ const jwt    = require('jsonwebtoken');
 const {
   podeAcessarOS, motivoBloqueioEdicao, acrescentarHistorico, fotosValidas,
 } = require('./regras');
+const ERRO_FOTO_INVALIDA = 'Foto inválida: envie uma imagem (JPEG ou PNG).';
 
 const app = express();
 
@@ -842,7 +843,9 @@ function valoresInsert(o, numero, criadoEm, criadoPor) {
 app.post('/api/ordens', criadorOS, async (req, res) => {
   const client = await pool.connect();
   try {
-    const o = req.body;
+    const o = req.body || {};
+    if (!fotosValidas(o.fotoAbertura) || !fotosValidas(o.fotosPdf || o.fotos_pdf))
+      return res.status(400).json({ erro: ERRO_FOTO_INVALIDA });
     await client.query('BEGIN');
     await client.query('LOCK TABLE ordens_servico IN SHARE ROW EXCLUSIVE MODE');
     const ano = new Date().getFullYear();
@@ -884,6 +887,8 @@ app.post('/api/ordens/importar', criadorOS, async (req, res) => {
   if (lista.length > 2000) {
     return res.status(400).json({ erro: 'Máximo de 2000 ordens por importação' });
   }
+  if (lista.some(o => !o || !fotosValidas(o.fotoAbertura) || !fotosValidas(o.fotosPdf || o.fotos_pdf)))
+    return res.status(400).json({ erro: ERRO_FOTO_INVALIDA });
 
   const client = await pool.connect();
   try {
@@ -944,7 +949,9 @@ function validarData(v) {
 app.put('/api/ordens/:id', qualquerUsuario, async (req, res) => {
   try {
     const { id } = req.params;
-    const o = req.body;
+    const o = req.body || {};
+    if (!fotosValidas(o.fotoAbertura) || !fotosValidas(o.fotoConclusao))
+      return res.status(400).json({ erro: ERRO_FOTO_INVALIDA });
     const atual = await pool.query('SELECT * FROM ordens_servico WHERE id = $1', [id]);
     if (!atual.rows.length) return res.status(404).json({ erro: 'Nao encontrada' });
     const cur = atual.rows[0];
@@ -1160,6 +1167,7 @@ app.post('/api/ordens/:id/registrar-inicio', adminOuEquipe, async (req, res) => 
     const { foto, gps, dataHora, carimbada } = req.body;
     if (!gps || !String(gps).trim())
       return res.status(400).json({ erro: 'Foto de início precisa de GPS. Ative a localização do dispositivo e permita o acesso.' });
+    if (!fotosValidas(foto)) return res.status(400).json({ erro: ERRO_FOTO_INVALIDA });
 
     const { rows: atual } = await pool.query('SELECT * FROM ordens_servico WHERE id = $1', [id]);
     if (!atual.length) return res.status(404).json({ erro: 'OS não encontrada' });
@@ -1220,6 +1228,7 @@ app.post('/api/ordens/:id/registrar-fim', adminOuEquipe, async (req, res) => {
     const { foto, gps, dataHora, carimbada } = req.body;
     if (!gps || !String(gps).trim())
       return res.status(400).json({ erro: 'Foto de conclusão precisa de GPS. Ative a localização do dispositivo e permita o acesso.' });
+    if (!fotosValidas(foto)) return res.status(400).json({ erro: ERRO_FOTO_INVALIDA });
 
     const { rows: atual } = await pool.query('SELECT * FROM ordens_servico WHERE id = $1', [id]);
     if (!atual.length) return res.status(404).json({ erro: 'OS não encontrada' });
@@ -1281,6 +1290,7 @@ async function registrarPausaOuRetomada(req, res, pausar) {
     const { foto, gps, dataHora, carimbada } = req.body;
     const motivo = String(req.body.motivo || '').trim().slice(0, 500);
     if (!foto) return res.status(400).json({ erro: `Tire a foto da ${rotulo} do serviço` });
+    if (!fotosValidas(foto)) return res.status(400).json({ erro: ERRO_FOTO_INVALIDA });
     if (!gps || !String(gps).trim())
       return res.status(400).json({ erro: `Foto de ${rotulo} precisa de GPS. Ative a localização do dispositivo e permita o acesso.` });
     if (pausar && !motivo)
@@ -1354,6 +1364,7 @@ app.post('/api/ordens/:id/atualizar-foto', adminOuEquipe, async (req, res) => {
     if (tipo !== 'inicio' && tipo !== 'fim')
       return res.status(400).json({ erro: 'Tipo inválido (use inicio ou fim)' });
     if (!foto) return res.status(400).json({ erro: 'Foto não informada' });
+    if (!fotosValidas(foto)) return res.status(400).json({ erro: ERRO_FOTO_INVALIDA });
     if (!gps || !String(gps).trim())
       return res.status(400).json({ erro: 'A foto precisa de GPS. Ative a localização do dispositivo e permita o acesso.' });
 
