@@ -25,3 +25,14 @@ LANG=pt_BR.UTF-8 node docs/manual/scripts/capturar-telas.js /tmp/telas
 celular saem em 390×844 e as de computador em 1366×860, ambas em escala 2×.
 Antes de copiar para `../img/`, reduza as imagens (as do manual foram
 quantizadas para 256 cores).
+
+## Gerar os PDFs
+
+```bash
+pip install markdown pypdf
+python3 docs/manual/scripts/gerar-pdfs.py        # saída em docs/manual/pdf/
+```
+
+Gera um PDF por perfil (capa, manual e um anexo com fluxo, login e tela
+principal) e o `00-manual-completo.pdf`. Usa Node + Playwright (Chromium) e as
+fontes Inter e Noto Color Emoji. O visual fica em `manual-pdf.css`.

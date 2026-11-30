@@ -13,6 +13,9 @@ então cada pessoa só precisa ler o manual do próprio perfil.
 | [✅ Gestor](./05-gestor.md) | Responsável técnico da empresa | Confere o serviço da equipe e fecha (ou rejeita) a O.S. |
 | [👷 Equipe](./06-equipe.md) | Equipes de campo (celular) | Inicia, pausa, retoma e conclui o serviço com foto e GPS |
 
+> 📄 **Versões em PDF** (para imprimir ou enviar às equipes): pasta [`pdf/`](./pdf/). Há um PDF por
+> perfil e o [manual completo](./pdf/00-manual-completo.pdf).
+
 > As telas deste manual foram capturadas com **dados fictícios** (nomes, endereços,
 > empresas e fotos ilustrativas). No mapa do Dashboard, a cidade aparece ao fundo
 > no sistema real; nas capturas o fundo ficou cinza porque o mapa não pôde ser
