@@ -10,6 +10,8 @@ Motivação da reescrita (dores da v1):
 
 O sistema legado está preservado em [`legacy/`](./legacy) e serve de fonte para a migração de dados.
 
+📘 **Manual do usuário** (por perfil, com telas): [`docs/manual/`](./docs/manual/README.md).
+
 ## Stack
 
 | Camada | Tecnologia |
