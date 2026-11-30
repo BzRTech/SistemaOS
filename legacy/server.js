@@ -797,12 +797,7 @@ app.get('/api/ordens/:id', qualquerUsuario, async (req, res) => {
     const os = rows[0];
     // Isolamento por empresa/equipe: uma empresa (ou sua equipe) só acessa as
     // próprias OS. SEINFRA/admin veem todas.
-    if (req.usuario.perfil === 'equipe' &&
-        (os.equipe_designada !== req.usuario.equipe_nome ||
-         os.empresa_designada !== req.usuario.empresa))
-      return res.status(403).json({ erro: 'Sem acesso a esta O.S.' });
-    if ((req.usuario.perfil === 'goldman' || req.usuario.perfil === 'gestor') &&
-        os.empresa_designada !== req.usuario.empresa)
+    if (!podeAcessarOS(req.usuario, os))
       return res.status(403).json({ erro: 'Sem acesso a esta O.S.' });
     res.json(mapRow(os, true));
   } catch (e) { console.error('GET /api/ordens/:id:', e.message); res.status(500).json({ erro: e.message }); }
@@ -1119,7 +1114,7 @@ app.post('/api/ordens/:id/encaminhar', adminOuGoldman, async (req, res) => {
       return res.status(400).json({ erro: 'Só é possível definir ou trocar a equipe antes do início do serviço' });
     // Goldman só encaminha OS da própria empresa e para equipes cadastradas nela
     const empresaOS = os.empresa_designada;
-    if (req.usuario.perfil === 'goldman' && req.usuario.empresa && empresaOS && req.usuario.empresa !== empresaOS)
+    if (!podeAcessarOS(req.usuario, os))
       return res.status(403).json({ erro: 'Esta OS pertence a outra empresa' });
     const { rows: eqRows } = await pool.query(
       `SELECT 1 FROM usuarios WHERE perfil = 'equipe' AND equipe_nome = $1 AND empresa = $2 AND ativo = true LIMIT 1`,
@@ -1178,9 +1173,7 @@ app.post('/api/ordens/:id/registrar-inicio', adminOuEquipe, async (req, res) => 
     // Valida que a OS está designada para a equipe E empresa do usuário
     // (o nome da equipe se repete entre empresas — checar só ele permitiria
     //  que a "Equipe 1" de outra empresa manipulasse esta OS)
-    if (req.usuario.perfil === 'equipe' &&
-        (os.equipe_designada !== req.usuario.equipe_nome ||
-         os.empresa_designada !== req.usuario.empresa))
+    if (!podeAcessarOS(req.usuario, os))
       return res.status(403).json({ erro: 'Esta OS não está designada para sua equipe' });
 
     const historico = parseHistorico(os.historico);
@@ -1238,9 +1231,7 @@ app.post('/api/ordens/:id/registrar-fim', adminOuEquipe, async (req, res) => {
       return res.status(400).json({ erro: 'OS precisa estar em execução para registrar fim' });
     if (os.pausada)
       return res.status(400).json({ erro: 'O serviço está pausado. Retome o serviço antes de registrar a conclusão.' });
-    if (req.usuario.perfil === 'equipe' &&
-        (os.equipe_designada !== req.usuario.equipe_nome ||
-         os.empresa_designada !== req.usuario.empresa))
+    if (!podeAcessarOS(req.usuario, os))
       return res.status(403).json({ erro: 'Esta OS não está designada para sua equipe' });
 
     const historico = parseHistorico(os.historico);
@@ -1299,9 +1290,7 @@ async function registrarPausaOuRetomada(req, res, pausar) {
     if (!atual.length) return res.status(404).json({ erro: 'OS não encontrada' });
     const os = atual[0];
 
-    if (req.usuario.perfil === 'equipe' &&
-        (os.equipe_designada !== req.usuario.equipe_nome ||
-         os.empresa_designada !== req.usuario.empresa))
+    if (!podeAcessarOS(req.usuario, os))
       return res.status(403).json({ erro: 'Esta OS não está designada para sua equipe' });
     if (os.status !== 'em_execucao')
       return res.status(400).json({ erro: `OS precisa estar em execução para registrar ${rotulo}` });
@@ -1373,9 +1362,7 @@ app.post('/api/ordens/:id/atualizar-foto', adminOuEquipe, async (req, res) => {
     const os = atual[0];
 
     // Isolamento: equipe só mexe na própria OS (equipe + empresa)
-    if (req.usuario.perfil === 'equipe' &&
-        (os.equipe_designada !== req.usuario.equipe_nome ||
-         os.empresa_designada !== req.usuario.empresa))
+    if (!podeAcessarOS(req.usuario, os))
       return res.status(403).json({ erro: 'Esta OS não está designada para sua equipe' });
 
     // Só permite trocar enquanto a OS não foi fechada/cancelada
@@ -1480,8 +1467,7 @@ app.post('/api/ordens/:id/validar', validadores, async (req, res) => {
     if (os.status === 'aguardando_gestor') {
       if (perfil === 'seinfra')
         return res.status(400).json({ erro: 'Esta O.S. ainda aguarda a validação do gestor da empresa.' });
-      if (perfil === 'gestor' && req.usuario.empresa && os.empresa_designada &&
-          req.usuario.empresa !== os.empresa_designada)
+      if (!podeAcessarOS(req.usuario, os))
         return res.status(403).json({ erro: 'Esta O.S. pertence a outra empresa.' });
 
       if (aceitar) {
