@@ -1,0 +1,78 @@
+/* Folha de estilo dos PDFs do manual (impressão A4). */
+:root { --vinho:#7d0a1c; --vermelho:#c41230; --clara:#fdecef; --texto:#1f2937; --suave:#6b7280; --borda:#e5e7eb; --fundo:#f6f7f9; --azul:#1d4ed8; }
+* { box-sizing: border-box; }
+html, body { margin:0; background:#fff; }
+body { font-family: Inter, "Noto Color Emoji", sans-serif; color:var(--texto); font-size:10.2pt; line-height:1.5; -webkit-print-color-adjust:exact; print-color-adjust:exact; }
+body.so-capa > :not(.capa) { display:none !important; }
+body.sem-capa .capa { display:none !important; }
+
+/* capa */
+.capa { width:210mm; height:296mm; position:relative; display:flex; flex-direction:column; overflow:hidden; background:#fff; }
+.capa-topo { background:linear-gradient(160deg, var(--vinho) 0%, #5a0614 100%); color:#fff; padding:36mm 22mm 26mm; flex:0 0 auto; min-height:190mm; display:flex; flex-direction:column; justify-content:flex-end; }
+.capa-org { font-size:9pt; letter-spacing:.14em; font-weight:600; opacity:.8; margin-bottom:auto; }
+.capa-icone { font-size:46pt; line-height:1; margin-bottom:10mm; background:rgba(255,255,255,.12); width:28mm; height:28mm; border-radius:7mm; display:flex; align-items:center; justify-content:center; }
+.capa-tipo { font-size:13pt; font-weight:600; opacity:.85; text-transform:uppercase; letter-spacing:.08em; }
+.capa-titulo { font-family:"Inter Display", Inter, sans-serif; font-size:40pt; line-height:1.05; margin:3mm 0 4mm; font-weight:800; border:0; padding:0; color:#fff; }
+.capa-sub { font-size:14pt; opacity:.9; }
+.capa-rodape { padding:14mm 22mm; display:flex; justify-content:space-between; align-items:flex-end; font-size:11pt; color:var(--texto); border-bottom:1px solid var(--borda); }
+.capa-data { color:var(--suave); }
+.capa-nota { padding:0 22mm; color:var(--suave); font-size:8.5pt; margin-top:auto; margin-bottom:14mm; }
+
+/* sumário do manual completo */
+.sumario { break-after:page; }
+.sumario ol { list-style:none; padding:0; margin:6mm 0 0; counter-reset:s; }
+.sumario li { border-bottom:1px solid var(--borda); }
+.sumario a { display:block; padding:4mm 2mm; color:var(--texto); text-decoration:none; font-size:12.5pt; font-weight:600; }
+.sumario a span { display:inline-block; width:9mm; }
+.sumario em { font-style:normal; color:var(--suave); font-weight:400; font-size:10.5pt; }
+
+/* manuais */
+.manual { break-before:page; }
+.sumario + .manual, body.sem-capa > .manual:first-of-type { break-before:auto; }
+h1, h2, h3, h4 { font-family:"Inter Display", Inter, sans-serif; color:var(--vinho); line-height:1.25; break-after:avoid; }
+h1 { font-size:21pt; margin:0 0 4mm; padding-bottom:3mm; border-bottom:3px solid var(--vermelho); }
+h2 { font-size:14.5pt; margin:8mm 0 3mm; padding-top:2mm; }
+h3 { font-size:11.5pt; margin:5mm 0 2mm; color:var(--texto); }
+p { margin:0 0 2.6mm; }
+ul, ol { margin:0 0 3mm; padding-left:5.5mm; }
+ol { padding-left:7.5mm; }
+li { margin:0 0 1.2mm; }
+a { color:var(--azul); text-decoration:none; }
+strong { color:#111827; }
+hr { border:0; border-top:1px solid var(--borda); margin:5mm 0; }
+code { font-family:"JetBrains Mono", monospace; font-size:8.8pt; background:var(--fundo); border:1px solid var(--borda); border-radius:3px; padding:0 1.2mm; }
+pre { background:var(--fundo); border:1px solid var(--borda); border-radius:4px; padding:3mm; font-size:8.5pt; white-space:pre-wrap; }
+blockquote { margin:3mm 0; padding:2.5mm 4mm; background:#eff4ff; border-left:3px solid var(--azul); border-radius:0 4px 4px 0; color:#1e3a8a; break-inside:avoid; }
+blockquote p { margin:0; }
+table { width:100%; border-collapse:collapse; margin:2mm 0 4mm; font-size:9pt; break-inside:auto; }
+thead { display:table-header-group; }
+tr { break-inside:avoid; }
+th { background:var(--vinho); color:#fff; text-align:left; font-weight:600; padding:2mm 2.4mm; }
+td { padding:1.8mm 2.4mm; border-bottom:1px solid var(--borda); vertical-align:top; }
+tr:nth-child(even) td { background:#fafafa; }
+td:not(:first-child), th:not(:first-child) { }
+
+/* imagens */
+img { max-width:100%; border:1px solid #d1d5db; border-radius:6px; box-shadow:0 1px 3px rgba(0,0,0,.08); }
+p > img:only-child { display:block; width:88%; margin:2mm auto 4mm; break-inside:avoid; }
+p:has(> img:only-child) { break-inside:avoid; text-align:center; }
+.duo { display:flex; gap:7mm; align-items:flex-start; margin:2mm 0 5mm; break-inside:avoid; }
+.duo .txt { flex:1; min-width:0; }
+.duo .txt > :first-child { margin-top:0; }
+.duo .figs { flex:0 0 50mm; }
+.duo .figs img { width:50mm; display:block; }
+.duo .txt p > img, .txt img { width:50mm; display:block; margin:2mm 0; }
+.par { margin:2mm 0 5mm; }
+.par .figs { break-inside:avoid; }
+.par .figs { display:flex; gap:6mm; justify-content:center; margin-top:2mm; }
+.par .figs img { width:50mm; }
+
+/* fluxo da O.S. (substitui o diagrama do índice) */
+.fluxo { display:flex; flex-wrap:wrap; align-items:center; gap:2mm 1mm; margin:3mm 0 2mm; break-inside:avoid; }
+.passo { background:var(--clara); border:1.5px solid var(--vermelho); border-radius:5px; padding:2mm 3mm; font-size:9pt; text-align:center; }
+.passo small { display:block; font-size:7.5pt; color:var(--suave); }
+.passo.fim { background:#e8f6ee; border-color:#1a7f4b; }
+.seta { font-size:7pt; color:var(--suave); text-align:center; line-height:1.2; padding:0 1mm; }
+.seta::after { content:"➜"; display:block; font-size:12pt; color:var(--vermelho); }
+.fluxo-volta { font-size:9pt; background:#fff7ed; border:1px dashed #c2410c; border-radius:5px; padding:2mm 3mm; }
+.anexo h1 { font-size:18pt; }
