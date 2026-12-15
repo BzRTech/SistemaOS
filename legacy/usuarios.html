@@ -294,9 +294,9 @@ select.input {
             </div>
             <div class="form-grid duplo">
               <div>
-                <label class="label" for="senha">Senha (mínimo 6 caracteres)</label>
+                <label class="label" for="senha">Senha (mínimo 8 caracteres)</label>
                 <input class="input" type="text" id="senha" placeholder="••••••••"
-                       autocomplete="new-password" minlength="6" required>
+                       autocomplete="new-password" minlength="8" required>
               </div>
               <div>
                 <label class="label" for="perfil">Categoria de acesso</label>
@@ -688,6 +688,8 @@ function cartaoUsuario(u) {
       </div>
       <div class="acoes">
         <button class="btn btn-secondary btn-sm" onclick="alternarEditor('${u.id}')">${EDITANDO === u.id ? 'Fechar' : 'Editar'}</button>
+        <button class="btn btn-secondary btn-sm" onclick="encerrarSessoes('${u.id}')"
+                title="Desconecta ${souEu ? 'os seus outros aparelhos' : 'todos os aparelhos desta pessoa'}">Encerrar sessões</button>
         ${souEu ? '' : `
           <button class="btn btn-secondary btn-sm" onclick="alternarAtivo('${u.id}', ${!u.ativo})">${u.ativo ? 'Desativar' : 'Reativar'}</button>
           <button class="btn btn-danger-suave btn-sm" onclick="abrirModalExcluir('${u.id}')">Excluir</button>
@@ -712,6 +714,9 @@ function cartaoUsuario(u) {
             <label class="label">Nova senha (deixe em branco p/ manter)</label>
             <input class="input" id="e-senha-${u.id}" type="text" placeholder="Não alterar"
                    autocomplete="new-password">
+            ${souEu ? `
+            <label class="label" style="margin-top:8px">Senha atual (para trocar a sua senha)</label>
+            <input class="input" id="e-senha-atual-${u.id}" type="password" autocomplete="current-password">` : ''}
           </div>
           <div>
             <label class="label">Categoria de acesso</label>
@@ -756,7 +761,7 @@ async function criarUsuario(e) {
   const perfil = document.getElementById('perfil').value;
   const btn    = document.getElementById('btnCriar');
 
-  if (senha.length < 6) { alertaForm('A senha precisa ter ao menos 6 caracteres.'); return; }
+  if (senha.length < 8) { alertaForm('A senha precisa ter ao menos 8 caracteres.'); return; }
 
   const corpo = { nome, email, senha, perfil };
   if (perfil === 'equipe') {
@@ -804,6 +809,8 @@ async function atualizar(id, corpo, msgOk) {
     });
     const data = await r.json();
     if (!r.ok) { toast(data.erro || 'Erro ao salvar'); return false; }
+    // trocou a própria senha: as sessões antigas caem e este aparelho recebe um token novo
+    if (data.token) localStorage.setItem('os_token', data.token);
     toast(msgOk);
     await carregarUsuarios();
     return true;
@@ -820,10 +827,16 @@ async function salvarUsuario(id) {
   const perfil = document.getElementById(`e-perfil-${id}`).value;
 
   if (!nome || !email) { toast('Nome e e-mail são obrigatórios'); return; }
-  if (senha && senha.length < 6) { toast('A nova senha precisa ter ao menos 6 caracteres'); return; }
+  if (senha && senha.length < 8) { toast('A nova senha precisa ter ao menos 8 caracteres'); return; }
 
   const corpo = { nome, email, perfil };
   if (senha) corpo.senha = senha;
+  // trocar a própria senha exige confirmar a senha atual
+  if (senha && id === EU.id) {
+    const atualEl = document.getElementById(`e-senha-atual-${id}`);
+    corpo.senhaAtual = atualEl ? atualEl.value : '';
+    if (!corpo.senhaAtual) { toast('Informe a sua senha atual para trocar a senha'); return; }
+  }
   if (perfil === 'equipe') {
     const eqEl = document.getElementById(`e-equipe-${id}`);
     if (eqEl) corpo.equipe_nome = eqEl.value;
@@ -850,6 +863,28 @@ async function alternarAtivo(id, ativo) {
   if (!u) return;
   if (!ativo && !confirm(`Desativar o acesso de ${u.nome}?\n\nA pessoa deixa de entrar no sistema, mas a conta e o histórico continuam guardados.`)) return;
   await atualizar(id, { ativo }, ativo ? 'Acesso reativado' : 'Acesso desativado');
+}
+
+// ── Encerrar sessões ─────────────────────────────────────────────────────────
+// Desconecta todos os aparelhos logados com a conta (celular perdido, aparelho
+// da equipe trocado de mãos). Na própria conta, este aparelho continua logado.
+async function encerrarSessoes(id) {
+  const u = USUARIOS.find(x => x.id === id);
+  if (!u) return;
+  const propria = id === EU.id;
+  const msg = propria
+    ? 'Encerrar as suas sessões nos outros aparelhos?\n\nEste aparelho continua conectado.'
+    : `Encerrar todas as sessões de ${u.nome}?\n\nA pessoa será desconectada de todos os aparelhos e precisará entrar de novo.`;
+  if (!confirm(msg)) return;
+  try {
+    const r = await apiFetch(`/api/auth/usuarios/${id}/encerrar-sessoes`, { method: 'POST' });
+    const data = await r.json();
+    if (!r.ok) { toast(data.erro || 'Erro ao encerrar as sessões'); return; }
+    if (data.token) localStorage.setItem('os_token', data.token);
+    toast(propria ? 'Sessões nos outros aparelhos encerradas' : `Sessões de ${u.nome} encerradas`);
+  } catch (e) {
+    toast('Erro de conexão: ' + e.message);
+  }
 }
 
 // ── Exclusão definitiva ───────────────────────────────────────────────────────
