@@ -391,17 +391,20 @@ async function iniciarBanco() {
   // A auditoria é somente inserção: o banco recusa UPDATE, DELETE e TRUNCATE,
   // mesmo vindos de um bug no app ou de alguém com acesso ao banco pelo app.
   // (Para expurgo por retenção, o DBA desabilita a trigger conscientemente.)
+  // Tudo num bloco só, com trava: dois servidores subindo ao mesmo tempo (deploy)
+  // não podem criar a mesma função/trigger em paralelo e derrubar o boot.
   await pool.query(`
-    CREATE OR REPLACE FUNCTION auditoria_somente_insercao() RETURNS trigger
-    LANGUAGE plpgsql AS $f$
+    DO $aud$
     BEGIN
-      RAISE EXCEPTION 'auditoria é somente inserção: registros não podem ser alterados nem apagados';
-    END
-    $f$
-  `);
-  await pool.query(`
-    DO $trg$
-    BEGIN
+      PERFORM pg_advisory_xact_lock(hashtext('sistemaos.auditoria_imutavel'));
+      IF NOT EXISTS (SELECT 1 FROM pg_proc WHERE proname = 'auditoria_somente_insercao') THEN
+        CREATE FUNCTION auditoria_somente_insercao() RETURNS trigger
+        LANGUAGE plpgsql AS $f$
+        BEGIN
+          RAISE EXCEPTION 'auditoria é somente inserção: registros não podem ser alterados nem apagados';
+        END
+        $f$;
+      END IF;
       IF NOT EXISTS (SELECT 1 FROM pg_trigger
                       WHERE tgname = 'auditoria_imutavel' AND tgrelid = 'auditoria'::regclass) THEN
         CREATE TRIGGER auditoria_imutavel BEFORE UPDATE OR DELETE ON auditoria
@@ -413,7 +416,7 @@ async function iniciarBanco() {
           FOR EACH STATEMENT EXECUTE FUNCTION auditoria_somente_insercao();
       END IF;
     END
-    $trg$
+    $aud$
   `);
 
   console.log('Banco de dados pronto!');
@@ -612,13 +615,19 @@ function auditarComLimite(limitador, chave, req, dados) {
 
 // Token com assinatura inválida não é sessão expirada: é alguém tentando forjar
 // ou adulterar um token. O `sub` alegado vai no detalhe, mas não como autor.
+// Só erros que indicam token adulterado: "jwt malformed" é o que chega de uma
+// aba que ficou com token "null" depois do logout, e não é ataque.
+const MOTIVOS_TOKEN_FORJADO = new Set(['invalid signature', 'invalid algorithm', 'jwt signature is required']);
 function auditarTokenInvalido(req, token, erro) {
-  const alegado = jwt.decode(token) || {};
-  auditarComLimite(avisosTokenInvalido, ipDaRequisicao(req), req, {
+  let alegado = {};
+  try { alegado = jwt.decode(token) || {}; } catch {}
+  // Sem IP confiável, o atacante gira o X-Forwarded-For: aí o limite é global.
+  const chave = LIMITAR_POR_IP ? ipDaRequisicao(req) : 'global';
+  auditarComLimite(avisosTokenInvalido, chave, req, {
     categoria: 'acesso', acao: 'token_invalido', usuario: {},
     entidadeRef: `${req.method} ${req.path}`,
     descricao: 'Requisição com token de acesso inválido (assinatura não confere ou token malformado)',
-    detalhe: { motivo: String(erro.message || '').slice(0, 100), subAlegado: alegado.sub || null },
+    detalhe: { motivo: String(erro.message || '').slice(0, 100), subAlegado: alegado.sub ? String(alegado.sub).slice(0, 64) : null },
   });
 }
 
@@ -631,7 +640,7 @@ function autenticar(papeis) {
     try {
       payload = jwt.verify(token, JWT_SECRET);
     } catch (e) {
-      if (e.name === 'JsonWebTokenError') auditarTokenInvalido(req, token, e);
+      if (MOTIVOS_TOKEN_FORJADO.has(e.message)) auditarTokenInvalido(req, token, e);
       return res.status(401).json({ erro: 'Token inválido ou expirado' });
     }
     try {
@@ -679,11 +688,13 @@ const validadores    = autenticar(['admin', 'seinfra', 'gestor']);
 // as falhas antigas saírem da janela — mesmo com a senha certa.
 const JANELA_LOGIN_MS = 15 * 60 * 1000;
 const limiteLoginEmail = criarLimitador({ max: 5, janelaMs: JANELA_LOGIN_MS });
-const limiteLoginIp    = criarLimitador({ max: 20, janelaMs: JANELA_LOGIN_MS });
-// Sem TRUST_PROXY configurado, o IP sai do X-Forwarded-For que o próprio cliente
-// envia: contar por ele deixaria um atacante bloquear o IP de outra pessoa (ou o
-// da prefeitura inteira). Nesse caso vale só o limite por e-mail.
-const LIMITAR_POR_IP = app.get('trust proxy') !== true;
+const limiteLoginIp    = criarLimitador({ max: 30, janelaMs: JANELA_LOGIN_MS });
+// Só com TRUST_PROXY = número de proxies (ou lista de redes) o IP é confiável.
+// Com `true` (padrão) o IP sai do X-Forwarded-For que o próprio cliente envia, e
+// com `false` atrás de proxy todo mundo teria o IP do proxy: contar por ele
+// deixaria alguém bloquear o IP de outra pessoa, ou de todos. Nesses casos vale
+// só o limite por e-mail.
+const LIMITAR_POR_IP = typeof app.get('trust proxy') !== 'boolean';
 // O bloqueio é auditado uma vez por janela (e-mail + IP), não a cada tentativa,
 // para um ataque não inundar a auditoria.
 const bloqueiosAuditados = new Map();
@@ -695,9 +706,16 @@ function esperaLogin(req, emailNorm) {
   const porIp = LIMITAR_POR_IP ? limiteLoginIp.bloqueado(ipDaRequisicao(req)) : 0;
   return Math.max(limiteLoginEmail.bloqueado(emailNorm), porIp);
 }
+// A tentativa é contada ANTES de conferir a senha (o bcrypt é lento: contar
+// depois deixaria uma rajada simultânea passar toda pelo limite) e é
+// descontada quando a senha confere.
 function registrarFalhaLogin(req, emailNorm) {
   limiteLoginEmail.registrarFalha(emailNorm);
   if (LIMITAR_POR_IP) limiteLoginIp.registrarFalha(ipDaRequisicao(req));
+}
+function desfazerFalhaLogin(req, emailNorm) {
+  limiteLoginEmail.desfazer(emailNorm);
+  if (LIMITAR_POR_IP) limiteLoginIp.desfazer(ipDaRequisicao(req));
 }
 function recusarPorExcesso(req, res, emailNorm, espera) {
   const chave = emailNorm + '|' + ipDaRequisicao(req);
@@ -728,10 +746,14 @@ function redefinirLimitesLogin() {
 app.post('/api/auth/login', async (req, res) => {
   const { email, senha } = req.body || {};
   if (!email || !senha) return res.status(400).json({ erro: 'Email e senha obrigatórios' });
-  const emailNorm = String(email).toLowerCase().trim();
+  // O e-mail vira chave do limitador em memória: tamanho e tipo limitados antes.
+  if (typeof email !== 'string' || typeof senha !== 'string' || email.length > 254 || senha.length > 1024)
+    return res.status(400).json({ erro: 'Email ou senha inválidos' });
+  const emailNorm = email.toLowerCase().trim();
   try {
     const espera = esperaLogin(req, emailNorm);
     if (espera) return recusarPorExcesso(req, res, emailNorm, espera);
+    registrarFalhaLogin(req, emailNorm);
     const { rows } = await pool.query(
       'SELECT * FROM usuarios WHERE email = $1',
       [emailNorm]
@@ -740,7 +762,6 @@ app.post('/api/auth/login', async (req, res) => {
     // Toda tentativa de entrada (inclusive as que falham) fica registrada.
     if (!u || !u.ativo) {
       await bcrypt.compare(String(senha), HASH_FICTICIO);
-      registrarFalhaLogin(req, emailNorm);
       auditar(req, {
         categoria: 'acesso', acao: 'login_falhou',
         usuario: u ? { id: u.id, nome: u.nome, email: u.email, perfil: u.perfil, empresa: u.empresa } : { email: emailNorm },
@@ -751,7 +772,6 @@ app.post('/api/auth/login', async (req, res) => {
     }
     const ok = await bcrypt.compare(String(senha), u.senha_hash);
     if (!ok) {
-      registrarFalhaLogin(req, emailNorm);
       auditar(req, {
         categoria: 'acesso', acao: 'login_falhou',
         usuario: { id: u.id, nome: u.nome, email: u.email, perfil: u.perfil, empresa: u.empresa },
@@ -760,6 +780,7 @@ app.post('/api/auth/login', async (req, res) => {
       });
       return res.status(401).json({ erro: 'Credenciais inválidas' });
     }
+    desfazerFalhaLogin(req, emailNorm);
     limiteLoginEmail.limpar(emailNorm);
     await pool.query('UPDATE usuarios SET ultimo_acesso = NOW() WHERE id = $1', [u.id]);
     auditar(req, {
@@ -875,8 +896,8 @@ app.put('/api/auth/usuarios/:id', qualquerUsuario, async (req, res) => {
         return res.status(400).json({ erro: 'Informe a senha atual para trocar a sua senha.' });
       const espera = esperaLogin(req, anterior.email);
       if (espera) return recusarPorExcesso(req, res, anterior.email, espera);
+      registrarFalhaLogin(req, anterior.email);
       if (!(await bcrypt.compare(String(senhaAtual), hashAtual))) {
-        registrarFalhaLogin(req, anterior.email);
         auditar(req, {
           categoria: 'acesso', acao: 'senha_atual_incorreta',
           entidade: 'usuario', entidadeId: id, entidadeRef: anterior.email,
@@ -884,6 +905,7 @@ app.put('/api/auth/usuarios/:id', qualquerUsuario, async (req, res) => {
         });
         return res.status(400).json({ erro: 'Senha atual incorreta.' });
       }
+      desfazerFalhaLogin(req, anterior.email);
     }
     const campos = [], vals = [];
     if (nome)  { vals.push(nome.trim()); campos.push(`nome = $${vals.length}`); }
@@ -1998,7 +2020,7 @@ try { _pdfParse = require('pdf-parse'); } catch {}
 
 app.post('/api/protocolos/importar-pdf', criadorOS, async (req, res) => {
   if (!_pdfParse) {
-    return res.status(500).json({ erro: 'Dependência pdf-parse não instalada. Execute npm install no servidor.' });
+    return res.status(503).json({ erro: 'Importação de PDF indisponível no servidor (dependência pdf-parse não instalada).' });
   }
   try {
     const { pdf } = req.body;
@@ -2152,7 +2174,8 @@ app.post('/api/protocolos/importar-pdf', criadorOS, async (req, res) => {
     });
   } catch (e) {
     console.error('importar-pdf:', e.message);
-    res.status(500).json({ erro: 'Erro ao processar PDF: ' + e.message });
+    // arquivo ilegível é problema do arquivo enviado, não do servidor
+    res.status(422).json({ erro: 'Não foi possível ler o PDF: ' + String(e.message || '').slice(0, 200) });
   }
 });
 // ─── fim Protocolo SEN ─────────────────────────────────────────────────────────
@@ -2161,6 +2184,7 @@ app.post('/api/protocolos/importar-pdf', criadorOS, async (req, res) => {
 // quando NODE_ENV não é "production" (JSON malformado, corpo grande demais).
 // eslint-disable-next-line no-unused-vars
 app.use((err, req, res, next) => {
+  if (res.headersSent) return next(err);
   const status = err.status || err.statusCode || 500;
   if (status === 413) return res.status(413).json({ erro: 'Conteúdo grande demais.' });
   if (status >= 400 && status < 500) return res.status(status).json({ erro: 'Requisição inválida.' });
@@ -2175,7 +2199,10 @@ module.exports = { app, pool, iniciarBanco, JWT_SECRET, redefinirLimitesLogin };
 if (require.main === module) {
   const PORT = process.env.PORT || 3000;
   iniciarBanco().then(() => {
-    app.listen(PORT, () => console.log('Servidor rodando na porta ' + PORT));
+    app.listen(PORT, () => {
+      console.log('Servidor rodando na porta ' + PORT);
+      console.log(`trust proxy = ${JSON.stringify(app.get('trust proxy'))}; limite de login por IP ${LIMITAR_POR_IP ? 'ligado' : 'desligado (defina TRUST_PROXY)'}`);
+    });
   }).catch(err => {
     console.error('Erro ao conectar no banco:', err.message);
     process.exit(1);

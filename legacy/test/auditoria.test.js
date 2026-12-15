@@ -51,6 +51,12 @@ describe('auditoria', { skip: !temBanco && 'defina TEST_DATABASE_URL' }, () => {
       await assert.rejects(t.pool.query('TRUNCATE auditoria'), /somente inserção/);
     });
 
+    test('vários servidores subindo ao mesmo tempo não derrubam a migração', async () => {
+      const { iniciarBanco } = require('../server.js');
+      for (let rodada = 0; rodada < 5; rodada++)
+        await Promise.all([iniciarBanco(), iniciarBanco(), iniciarBanco()]);
+    });
+
     test('reiniciar o servidor (iniciarBanco de novo) mantém a proteção', async () => {
       const { iniciarBanco } = require('../server.js');
       await iniciarBanco();
@@ -89,6 +95,15 @@ describe('auditoria', { skip: !temBanco && 'defina TEST_DATABASE_URL' }, () => {
       assert.equal(reg.detalhe.subAlegado, admin.id);
     });
 
+    test('token "null" (aba deslogada) e token malformado não viram alarme de falsificação', async () => {
+      await new Promise(r => setTimeout(r, 100));
+      const antes = await contar('token_invalido');
+      for (const tk of ['null', 'undefined', 'abc.def'])
+        assert.equal((await t.api('GET', '/api/auth/me', tk)).status, 401);
+      await new Promise(r => setTimeout(r, 200));
+      assert.equal(await contar('token_invalido'), antes);
+    });
+
     test('token apenas expirado não polui a auditoria', async () => {
       const antes = await contar('token_invalido');
       const { JWT_SECRET } = require('../server.js');
@@ -104,6 +119,20 @@ describe('auditoria', { skip: !temBanco && 'defina TEST_DATABASE_URL' }, () => {
       await Promise.all(Array.from({ length: 30 }, () => t.api('GET', '/api/auth/me', forjado)));
       await new Promise(r => setTimeout(r, 300));
       assert.ok(await contar('token_invalido') - antes <= 5);
+    });
+
+    test('girar o X-Forwarded-For não contorna o limite de registros de token forjado', async () => {
+      await new Promise(r => setTimeout(r, 100));
+      const antes = await contar('token_invalido');
+      const forjado = jwt.sign({ sub: 'y'.repeat(5000) }, 'outro-segredo');
+      await Promise.all(Array.from({ length: 30 }, (_, i) => fetch(t.base + '/api/auth/me', {
+        headers: { Authorization: 'Bearer ' + forjado, 'X-Forwarded-For': `198.51.100.${i}` },
+      })));
+      await new Promise(r => setTimeout(r, 300));
+      assert.ok(await contar('token_invalido') - antes <= 5);
+      const { rows } = await t.pool.query(
+        `SELECT detalhe FROM auditoria WHERE acao = 'token_invalido' ORDER BY criado_em DESC LIMIT 1`);
+      if (rows.length) assert.ok(String(rows[0].detalhe.subAlegado || '').length <= 64);
     });
 
     test('a cadeia X-Forwarded-For completa fica registrada', async () => {

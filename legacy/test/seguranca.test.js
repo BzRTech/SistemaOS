@@ -32,6 +32,18 @@ describe('criarLimitador', () => {
     assert.equal(lim.bloqueado('a', 2), 0);
   });
 
+  test('desfazer remove só a falha mais recente da chave', () => {
+    const lim = criarLimitador({ max: 2, janelaMs: 1000 });
+    lim.registrarFalha('a', 0);
+    lim.registrarFalha('a', 10);
+    assert.ok(lim.bloqueado('a', 20) > 0);
+    lim.desfazer('a');
+    assert.equal(lim.bloqueado('a', 20), 0);
+    lim.desfazer('a');
+    lim.desfazer('a'); // sem falhas: não quebra
+    assert.equal(lim.tamanho(), 0);
+  });
+
   test('chave vazia nunca é limitada', () => {
     const lim = criarLimitador({ max: 1, janelaMs: 1000 });
     lim.registrarFalha('', 0);

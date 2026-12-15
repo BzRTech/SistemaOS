@@ -45,6 +45,15 @@ function criarLimitador({ max, janelaMs, maxChaves = 10000 }) {
       falhas.set(chave, vivas.slice(-max));
       podar(agora);
     },
+    // Desfaz a falha mais recente: a tentativa é contada ANTES de conferir a
+    // senha (senão uma rajada simultânea passaria toda pelo limite) e
+    // descontada quando a senha confere.
+    desfazer(chave) {
+      const lista = falhas.get(chave);
+      if (!lista) return;
+      lista.pop();
+      if (!lista.length) falhas.delete(chave);
+    },
     limpar(chave) { falhas.delete(chave); },
     redefinir() { falhas.clear(); },
     tamanho() { return falhas.size; },

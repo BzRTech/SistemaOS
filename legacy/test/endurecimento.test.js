@@ -7,6 +7,7 @@ describe('endurecimento', { skip: !temBanco && 'defina TEST_DATABASE_URL' }, () 
   let t, gestor;
 
   before(async () => {
+    delete process.env.TRUST_PROXY; // estes testes conferem o comportamento padrão
     t = await subirServidor();
     gestor = await t.criarUsuario('gestor', { empresa: 'Empresa A' });
   });
@@ -83,6 +84,14 @@ describe('endurecimento', { skip: !temBanco && 'defina TEST_DATABASE_URL' }, () 
       body: JSON.stringify({ email: 'outra@teste.local', senha: 'qualquer' }),
     });
     assert.equal(r.status, 401);
+  });
+
+  test('PDF ilegível responde 422 com a mensagem para o usuário', async () => {
+    const seinfra = await t.criarUsuario('seinfra');
+    const r = await t.api('POST', '/api/protocolos/importar-pdf', seinfra.token,
+      { pdf: Buffer.from('isto não é um pdf').toString('base64') });
+    assert.equal(r.status, 422);
+    assert.match(r.json.erro, /PDF/);
   });
 
   test('o módulo de segurança não é servido como arquivo', async () => {

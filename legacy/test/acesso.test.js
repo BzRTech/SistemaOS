@@ -62,10 +62,28 @@ describe('acesso', { skip: !temBanco && 'defina TEST_DATABASE_URL' }, () => {
     });
 
     test('muitas falhas do mesmo IP com e-mails diferentes bloqueiam o IP', async () => {
-      for (let i = 0; i < 20; i++)
+      for (let i = 0; i < 30; i++)
         assert.equal((await login(`naoexiste${i}@teste.local`, 'x')).status, 401);
       const u = await usuarioComSenha();
       assert.equal((await login(u.email, SENHA)).status, 429);
+    });
+
+    test('rajada simultânea de senhas erradas não passa do limite', async () => {
+      const u = await usuarioComSenha();
+      const rs = await Promise.all(Array.from({ length: 20 }, (_, i) => login(u.email, 'errada' + i)));
+      assert.ok(rs.filter(r => r.status === 401).length <= 5, rs.map(r => r.status).join(','));
+      assert.equal((await login(u.email, SENHA)).status, 429);
+    });
+
+    test('logins certos seguidos não contam como falha do IP', async () => {
+      const u = await usuarioComSenha();
+      for (let i = 0; i < 25; i++) assert.equal((await login(u.email, SENHA)).status, 200);
+    });
+
+    test('e-mail ou senha enormes (ou que não são texto) são recusados antes de tudo', async () => {
+      assert.equal((await login('a'.repeat(300) + '@teste.local', 'x')).status, 400);
+      assert.equal((await login({ $ne: 1 }, 'x')).status, 400);
+      assert.equal((await login('x@teste.local', 'a'.repeat(2000))).status, 400);
     });
 
     test('e-mail não cadastrado e senha errada dão a mesma resposta', async () => {
