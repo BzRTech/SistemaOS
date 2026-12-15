@@ -61,6 +61,15 @@ curl -X POST http://localhost:3000/api/auth/login \
 pnpm test   # inclui isolamento entre empresas/equipes e a máquina de estados
 ```
 
+App legado (o que está em produção) — testes de integração contra um
+PostgreSQL de **teste** (o banco é apagado a cada execução; nunca use o de produção):
+
+```bash
+TEST_DATABASE_URL=postgresql://usuario:senha@localhost:5432/sistemaos_teste pnpm test:legacy
+```
+
+Sem `TEST_DATABASE_URL`, só os testes unitários rodam e os de integração são pulados.
+
 ## Status de implementação (roteiro em fases)
 
 - [x] **Fase 0** — Fundação: monorepo, Prisma schema completo, docker-compose, seed, CI-ready.

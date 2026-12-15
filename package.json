@@ -14,6 +14,7 @@
     "dev:web": "pnpm --filter @sistemaos/web dev",
     "build": "pnpm -r build",
     "test": "pnpm --filter @sistemaos/api test",
+    "test:legacy": "node --test --test-concurrency=1 legacy/test/*.test.js",
     "prisma:generate": "pnpm --filter @sistemaos/api prisma generate",
     "prisma:migrate": "pnpm --filter @sistemaos/api prisma migrate dev",
     "prisma:seed": "pnpm --filter @sistemaos/api prisma db seed"
