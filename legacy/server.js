@@ -10,6 +10,7 @@ const {
   podeAcessarOS, motivoBloqueioEdicao, acrescentarHistorico,
   fotoValida, fotosValidas, fotosNovasValidas, gpsValido,
 } = require('./regras');
+const { criarLimitador, motivoSenhaFraca } = require('./seguranca');
 const ERRO_GPS_INVALIDO = 'GPS inválido: envie as coordenadas como "latitude,longitude".';
 const ERRO_FOTO_INVALIDA = 'Foto inválida: envie uma imagem (JPEG, PNG, WebP ou GIF).';
 
@@ -37,8 +38,53 @@ const JWT_SECRET = process.env.JWT_SECRET || (() => {
 })();
 const JWT_EXPIRY = '8h';
 
-app.set('trust proxy', true);
+// Quantos proxies à frente do app são confiáveis para o IP do cliente
+// (X-Forwarded-For). O padrão `true` confia em toda a cadeia, e o IP pode ser
+// forjado pelo próprio cliente. Em produção, defina TRUST_PROXY com o número de
+// proxies do provedor (ex.: 1) — a auditoria guarda a cadeia completa de todo modo.
+function lerTrustProxy(v) {
+  if (v === undefined || v === '' || v === 'true') return true;
+  if (v === 'false') return false;
+  return /^\d+$/.test(v) ? Number(v) : v;
+}
+app.set('trust proxy', lerTrustProxy(process.env.TRUST_PROXY));
 app.use(cors());
+app.disable('x-powered-by');
+
+// Cabeçalhos de segurança em todas as respostas. Sem CSP de scripts: as páginas
+// usam script inline; o que vai aqui não muda o funcionamento delas.
+app.use((req, res, next) => {
+  res.set({
+    'X-Content-Type-Options': 'nosniff',
+    // a impressão usa iframe da própria origem
+    'X-Frame-Options': 'SAMEORIGIN',
+    'Content-Security-Policy': "frame-ancestors 'self'; base-uri 'self'; object-src 'none'",
+    'Referrer-Policy': 'same-origin',
+    // a equipe de campo usa GPS e câmera; o resto fica desligado
+    'Permissions-Policy': 'geolocation=(self), camera=(self), microphone=(), payment=(), usb=()',
+  });
+  if (req.secure) res.set('Strict-Transport-Security', 'max-age=15552000');
+  // respostas da API trazem dados pessoais e fotos: nada de cache no aparelho
+  if (req.path.startsWith('/api/')) res.set('Cache-Control', 'no-store');
+  next();
+});
+
+// Erro 500 não devolve a mensagem interna (texto do Postgres, nomes de colunas):
+// ela vai para o log com um código curto, e o usuário recebe só o código.
+// Fica aqui, e não em cada rota, para valer também para as rotas futuras.
+app.use((req, res, next) => {
+  const json = res.json.bind(res);
+  res.json = (corpo) => {
+    if (res.statusCode >= 500 && corpo && typeof corpo === 'object' && 'erro' in corpo) {
+      const ref = require('crypto').randomBytes(4).toString('hex');
+      console.error(`[erro ${ref}] ${req.method} ${req.originalUrl.split('?')[0]}:`, corpo.erro);
+      return json({ erro: `Erro interno do servidor (código ${ref}). Se persistir, informe este código.`, ref });
+    }
+    return json(corpo);
+  };
+  next();
+});
+
 app.use(express.json({ limit: '20mb' }));
 // Só as páginas e os assets públicos. Servir a pasta inteira expunha o código
 // do servidor, package*.json e os testes.
@@ -291,6 +337,9 @@ async function iniciarBanco() {
   await pool.query(`ALTER TABLE usuarios ADD COLUMN IF NOT EXISTS equipe_nome TEXT`);
   // Migração: adicionar coluna empresa para vincular equipe à empresa
   await pool.query(`ALTER TABLE usuarios ADD COLUMN IF NOT EXISTS empresa TEXT`);
+  // Versão da sessão: vai dentro do token (claim `sv`). Incrementar invalida
+  // todos os tokens já emitidos para a pessoa (troca de senha, "encerrar sessões").
+  await pool.query(`ALTER TABLE usuarios ADD COLUMN IF NOT EXISTS sessao_versao INTEGER NOT NULL DEFAULT 0`);
 
   // Cria o primeiro usuário (admin) se o banco estiver vazio
   const { rows: semUsuarios } = await pool.query('SELECT id FROM usuarios LIMIT 1');
@@ -337,6 +386,38 @@ async function iniciarBanco() {
   await pool.query(`CREATE INDEX IF NOT EXISTS idx_auditoria_categoria ON auditoria (categoria)`);
   await pool.query(`CREATE INDEX IF NOT EXISTS idx_auditoria_usuario ON auditoria (usuario_id)`);
   await pool.query(`CREATE INDEX IF NOT EXISTS idx_auditoria_entidade ON auditoria (entidade_id)`);
+  // X-Forwarded-For como chegou: permite conferir o IP quando há proxies na frente.
+  await pool.query(`ALTER TABLE auditoria ADD COLUMN IF NOT EXISTS ip_cadeia TEXT`);
+  // A auditoria é somente inserção: o banco recusa UPDATE, DELETE e TRUNCATE,
+  // mesmo vindos de um bug no app ou de alguém com acesso ao banco pelo app.
+  // (Para expurgo por retenção, o DBA desabilita a trigger conscientemente.)
+  // Tudo num bloco só, com trava: dois servidores subindo ao mesmo tempo (deploy)
+  // não podem criar a mesma função/trigger em paralelo e derrubar o boot.
+  await pool.query(`
+    DO $aud$
+    BEGIN
+      PERFORM pg_advisory_xact_lock(hashtext('sistemaos.auditoria_imutavel'));
+      IF NOT EXISTS (SELECT 1 FROM pg_proc WHERE proname = 'auditoria_somente_insercao') THEN
+        CREATE FUNCTION auditoria_somente_insercao() RETURNS trigger
+        LANGUAGE plpgsql AS $f$
+        BEGIN
+          RAISE EXCEPTION 'auditoria é somente inserção: registros não podem ser alterados nem apagados';
+        END
+        $f$;
+      END IF;
+      IF NOT EXISTS (SELECT 1 FROM pg_trigger
+                      WHERE tgname = 'auditoria_imutavel' AND tgrelid = 'auditoria'::regclass) THEN
+        CREATE TRIGGER auditoria_imutavel BEFORE UPDATE OR DELETE ON auditoria
+          FOR EACH ROW EXECUTE FUNCTION auditoria_somente_insercao();
+      END IF;
+      IF NOT EXISTS (SELECT 1 FROM pg_trigger
+                      WHERE tgname = 'auditoria_sem_truncate' AND tgrelid = 'auditoria'::regclass) THEN
+        CREATE TRIGGER auditoria_sem_truncate BEFORE TRUNCATE ON auditoria
+          FOR EACH STATEMENT EXECUTE FUNCTION auditoria_somente_insercao();
+      END IF;
+    END
+    $aud$
+  `);
 
   console.log('Banco de dados pronto!');
 }
@@ -471,11 +552,15 @@ async function buscarOS(id) {
 // por isso qualquer erro de gravação é apenas logado no console.
 const CATEGORIAS_AUDITORIA = ['acesso', 'ordem', 'usuario', 'sistema'];
 
+// IP do cliente segundo o `trust proxy` (TRUST_PROXY).
 function ipDaRequisicao(req) {
-  const fwd = req.headers['x-forwarded-for'];
-  const ip = (Array.isArray(fwd) ? fwd[0] : (fwd || '').split(',')[0].trim())
-    || req.ip || (req.socket && req.socket.remoteAddress) || '';
+  const ip = req.ip || (req.socket && req.socket.remoteAddress) || '';
   return ip.replace(/^::ffff:/, '').slice(0, 60) || null;
+}
+function cadeiaDeIps(req) {
+  const fwd = req.headers['x-forwarded-for'];
+  const v = Array.isArray(fwd) ? fwd.join(', ') : fwd;
+  return v ? String(v).slice(0, 300) : null;
 }
 
 async function auditar(req, dados) {
@@ -485,8 +570,8 @@ async function auditar(req, dados) {
       `INSERT INTO auditoria
          (id, usuario_id, usuario_nome, usuario_email, perfil, empresa,
           categoria, acao, entidade, entidade_id, entidade_ref, descricao,
-          detalhe, ip, user_agent)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)`,
+          detalhe, ip, user_agent, ip_cadeia)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
       [
         uuidv4(), u.id || null, u.nome || null, u.email || null,
         u.perfil || null, u.empresa || null,
@@ -499,6 +584,7 @@ async function auditar(req, dados) {
         JSON.stringify(dados.detalhe || {}),
         req ? ipDaRequisicao(req) : null,
         req ? String(req.headers['user-agent'] || '').slice(0, 300) : null,
+        req ? cadeiaDeIps(req) : null,
       ]
     );
   } catch (e) {
@@ -507,25 +593,82 @@ async function auditar(req, dados) {
 }
 
 // ─── Auth / usuários ───────────────────────────────────────────────────────────
+// Emite o token de acesso. `sv` é a versão da sessão: quando muda no banco
+// (troca de senha, "encerrar sessões"), os tokens antigos deixam de valer.
+function emitirToken(u) {
+  const payload = { sub: u.id, perfil: u.perfil, sv: Number(u.sessao_versao) || 0 };
+  if (u.equipe_nome) payload.equipe_nome = u.equipe_nome;
+  if (u.empresa) payload.empresa = u.empresa;
+  return jwt.sign(payload, JWT_SECRET, { expiresIn: JWT_EXPIRY });
+}
+
+// Eventos de segurança que um atacante pode repetir à vontade (token forjado,
+// insistir numa rota proibida) são auditados com limite por origem, para não
+// inundar a auditoria: o primeiro registro basta para acender o alerta.
+const avisosTokenInvalido = criarLimitador({ max: 5, janelaMs: 60 * 1000 });
+const avisosAcessoNegado  = criarLimitador({ max: 20, janelaMs: 60 * 1000 });
+function auditarComLimite(limitador, chave, req, dados) {
+  if (limitador.bloqueado(chave)) return;
+  limitador.registrarFalha(chave);
+  auditar(req, dados);
+}
+
+// Token com assinatura inválida não é sessão expirada: é alguém tentando forjar
+// ou adulterar um token. O `sub` alegado vai no detalhe, mas não como autor.
+// Só erros que indicam token adulterado: "jwt malformed" é o que chega de uma
+// aba que ficou com token "null" depois do logout, e não é ataque.
+const MOTIVOS_TOKEN_FORJADO = new Set(['invalid signature', 'invalid algorithm', 'jwt signature is required']);
+function auditarTokenInvalido(req, token, erro) {
+  let alegado = {};
+  try { alegado = jwt.decode(token) || {}; } catch {}
+  // Sem IP confiável, o atacante gira o X-Forwarded-For: aí o limite é global.
+  const chave = LIMITAR_POR_IP ? ipDaRequisicao(req) : 'global';
+  auditarComLimite(avisosTokenInvalido, chave, req, {
+    categoria: 'acesso', acao: 'token_invalido', usuario: {},
+    entidadeRef: `${req.method} ${req.path}`,
+    descricao: 'Requisição com token de acesso inválido (assinatura não confere ou token malformado)',
+    detalhe: { motivo: String(erro.message || '').slice(0, 100), subAlegado: alegado.sub ? String(alegado.sub).slice(0, 64) : null },
+  });
+}
+
 function autenticar(papeis) {
   return async (req, res, next) => {
     const header = req.headers.authorization || '';
     const token  = header.startsWith('Bearer ') ? header.slice(7) : null;
     if (!token) return res.status(401).json({ erro: 'Não autenticado' });
+    let payload;
     try {
-      const payload = jwt.verify(token, JWT_SECRET);
+      payload = jwt.verify(token, JWT_SECRET);
+    } catch (e) {
+      if (MOTIVOS_TOKEN_FORJADO.has(e.message)) auditarTokenInvalido(req, token, e);
+      return res.status(401).json({ erro: 'Token inválido ou expirado' });
+    }
+    try {
       const { rows } = await pool.query(
-        'SELECT id, nome, email, perfil, equipe_nome, empresa, ativo FROM usuarios WHERE id = $1',
+        'SELECT id, nome, email, perfil, equipe_nome, empresa, ativo, sessao_versao FROM usuarios WHERE id = $1',
         [payload.sub]
       );
       if (!rows.length || !rows[0].ativo)
         return res.status(401).json({ erro: 'Usuário inválido ou inativo' });
-      req.usuario = rows[0];
-      if (papeis && papeis.length && !papeis.includes(rows[0].perfil))
+      const { sessao_versao, ...usuario } = rows[0];
+      // Tokens emitidos antes desta versão não têm `sv`: valem como versão 0.
+      if ((Number(payload.sv) || 0) !== sessao_versao)
+        return res.status(401).json({ erro: 'Sessão encerrada. Entre novamente.' });
+      req.usuario = usuario;
+      // Toda recusa por permissão (aqui ou nas regras da rota) vira registro.
+      res.on('finish', () => {
+        if (res.statusCode !== 403) return;
+        auditarComLimite(avisosAcessoNegado, usuario.id, req, {
+          categoria: 'acesso', acao: 'acesso_negado',
+          entidadeRef: `${req.method} ${req.baseUrl}${req.path}`,
+          descricao: 'Tentou uma operação sem permissão',
+        });
+      });
+      if (papeis && papeis.length && !papeis.includes(usuario.perfil))
         return res.status(403).json({ erro: 'Sem permissão para esta operação' });
       next();
-    } catch {
-      res.status(401).json({ erro: 'Token inválido ou expirado' });
+    } catch (e) {
+      res.status(500).json({ erro: e.message });
     }
   };
 }
@@ -539,12 +682,78 @@ const criadorOS      = autenticar(['admin', 'seinfra', 'assistente']);
 // Quem pode validar o serviço: gestor (etapa da empresa) e SEINFRA (etapa final).
 const validadores    = autenticar(['admin', 'seinfra', 'gestor']);
 
+// ─── Proteção contra força bruta ─────────────────────────────────────────────
+// Conta as senhas erradas por e-mail (adivinhar a senha de uma conta) e por IP
+// (testar muitas contas). Estourado o limite, a entrada fica recusada (429) até
+// as falhas antigas saírem da janela — mesmo com a senha certa.
+const JANELA_LOGIN_MS = 15 * 60 * 1000;
+const limiteLoginEmail = criarLimitador({ max: 5, janelaMs: JANELA_LOGIN_MS });
+const limiteLoginIp    = criarLimitador({ max: 30, janelaMs: JANELA_LOGIN_MS });
+// Só com TRUST_PROXY = número de proxies (ou lista de redes) o IP é confiável.
+// Com `true` (padrão) o IP sai do X-Forwarded-For que o próprio cliente envia, e
+// com `false` atrás de proxy todo mundo teria o IP do proxy: contar por ele
+// deixaria alguém bloquear o IP de outra pessoa, ou de todos. Nesses casos vale
+// só o limite por e-mail.
+const LIMITAR_POR_IP = typeof app.get('trust proxy') !== 'boolean';
+// O bloqueio é auditado uma vez por janela (e-mail + IP), não a cada tentativa,
+// para um ataque não inundar a auditoria.
+const bloqueiosAuditados = new Map();
+// Hash de uma senha qualquer: e-mail inexistente também passa pelo bcrypt, para
+// o tempo de resposta não revelar quais e-mails estão cadastrados.
+const HASH_FICTICIO = bcrypt.hashSync(require('crypto').randomBytes(16).toString('hex'), 12);
+
+function esperaLogin(req, emailNorm) {
+  const porIp = LIMITAR_POR_IP ? limiteLoginIp.bloqueado(ipDaRequisicao(req)) : 0;
+  return Math.max(limiteLoginEmail.bloqueado(emailNorm), porIp);
+}
+// A tentativa é contada ANTES de conferir a senha (o bcrypt é lento: contar
+// depois deixaria uma rajada simultânea passar toda pelo limite) e é
+// descontada quando a senha confere.
+function registrarFalhaLogin(req, emailNorm) {
+  limiteLoginEmail.registrarFalha(emailNorm);
+  if (LIMITAR_POR_IP) limiteLoginIp.registrarFalha(ipDaRequisicao(req));
+}
+function desfazerFalhaLogin(req, emailNorm) {
+  limiteLoginEmail.desfazer(emailNorm);
+  if (LIMITAR_POR_IP) limiteLoginIp.desfazer(ipDaRequisicao(req));
+}
+function recusarPorExcesso(req, res, emailNorm, espera) {
+  const chave = emailNorm + '|' + ipDaRequisicao(req);
+  const agora = Date.now();
+  if (!(bloqueiosAuditados.get(chave) > agora)) {
+    if (bloqueiosAuditados.size > 10000) bloqueiosAuditados.clear();
+    bloqueiosAuditados.set(chave, agora + espera);
+    auditar(req, {
+      categoria: 'acesso', acao: 'login_bloqueado',
+      usuario: req.usuario || { email: emailNorm },
+      entidade: 'usuario', entidadeRef: emailNorm,
+      descricao: 'Entrada bloqueada temporariamente por excesso de tentativas com senha errada',
+      detalhe: { esperaSegundos: Math.ceil(espera / 1000) },
+    });
+  }
+  res.set('Retry-After', String(Math.ceil(espera / 1000)));
+  return res.status(429).json({
+    erro: `Muitas tentativas com senha errada. Tente de novo em ${Math.ceil(espera / 60000)} minuto(s).`,
+  });
+}
+function redefinirLimitesLogin() {
+  limiteLoginEmail.redefinir();
+  limiteLoginIp.redefinir();
+  bloqueiosAuditados.clear();
+}
+
 // Login
 app.post('/api/auth/login', async (req, res) => {
-  const { email, senha } = req.body;
+  const { email, senha } = req.body || {};
   if (!email || !senha) return res.status(400).json({ erro: 'Email e senha obrigatórios' });
-  const emailNorm = String(email).toLowerCase().trim();
+  // O e-mail vira chave do limitador em memória: tamanho e tipo limitados antes.
+  if (typeof email !== 'string' || typeof senha !== 'string' || email.length > 254 || senha.length > 1024)
+    return res.status(400).json({ erro: 'Email ou senha inválidos' });
+  const emailNorm = email.toLowerCase().trim();
   try {
+    const espera = esperaLogin(req, emailNorm);
+    if (espera) return recusarPorExcesso(req, res, emailNorm, espera);
+    registrarFalhaLogin(req, emailNorm);
     const { rows } = await pool.query(
       'SELECT * FROM usuarios WHERE email = $1',
       [emailNorm]
@@ -552,6 +761,7 @@ app.post('/api/auth/login', async (req, res) => {
     const u = rows[0];
     // Toda tentativa de entrada (inclusive as que falham) fica registrada.
     if (!u || !u.ativo) {
+      await bcrypt.compare(String(senha), HASH_FICTICIO);
       auditar(req, {
         categoria: 'acesso', acao: 'login_falhou',
         usuario: u ? { id: u.id, nome: u.nome, email: u.email, perfil: u.perfil, empresa: u.empresa } : { email: emailNorm },
@@ -570,6 +780,8 @@ app.post('/api/auth/login', async (req, res) => {
       });
       return res.status(401).json({ erro: 'Credenciais inválidas' });
     }
+    desfazerFalhaLogin(req, emailNorm);
+    limiteLoginEmail.limpar(emailNorm);
     await pool.query('UPDATE usuarios SET ultimo_acesso = NOW() WHERE id = $1', [u.id]);
     auditar(req, {
       categoria: 'acesso', acao: 'login',
@@ -577,10 +789,7 @@ app.post('/api/auth/login', async (req, res) => {
       entidade: 'usuario', entidadeId: u.id, entidadeRef: u.email,
       descricao: `Entrou no sistema como ${u.perfil}`,
     });
-    const payload = { sub: u.id, perfil: u.perfil };
-    if (u.equipe_nome) payload.equipe_nome = u.equipe_nome;
-    if (u.empresa) payload.empresa = u.empresa;
-    const token = jwt.sign(payload, JWT_SECRET, { expiresIn: JWT_EXPIRY });
+    const token = emitirToken(u);
     const usuario = { id: u.id, nome: u.nome, email: u.email, perfil: u.perfil };
     if (u.equipe_nome) usuario.equipe_nome = u.equipe_nome;
     if (u.empresa) usuario.empresa = u.empresa;
@@ -620,6 +829,8 @@ app.post('/api/auth/usuarios', somenteAdmin, async (req, res) => {
     return res.status(400).json({ erro: 'Campos obrigatórios: nome, email, senha, perfil' });
   if (!PERFIS_VALIDOS.includes(perfil))
     return res.status(400).json({ erro: 'Perfil inválido' });
+  const senhaFraca = motivoSenhaFraca(senha);
+  if (senhaFraca) return res.status(400).json({ erro: senhaFraca });
   if (perfil === 'equipe') {
     if (!equipe_nome || !EQUIPES_VALIDAS.includes(equipe_nome))
       return res.status(400).json({ erro: 'equipe_nome obrigatório para perfil equipe (Equipe 1 a Equipe 6)' });
@@ -657,13 +868,45 @@ app.put('/api/auth/usuarios/:id', qualquerUsuario, async (req, res) => {
   const u = req.usuario;
   if (u.perfil !== 'admin' && u.id !== id)
     return res.status(403).json({ erro: 'Sem permissão' });
-  const { nome, email, senha, perfil, equipe_nome, empresa, ativo } = req.body;
+  const { nome, email, senha, senhaAtual, perfil, equipe_nome, empresa, ativo } = req.body || {};
+  const propria = u.id === id;
+  // O admin não pode se trancar para fora: a tela já esconde essas ações para a
+  // própria conta, e o servidor garante.
+  if (propria && u.perfil === 'admin') {
+    if (ativo !== undefined && !ativo)
+      return res.status(400).json({ erro: 'Você não pode desativar a própria conta.' });
+    if (perfil !== undefined && perfil !== 'admin')
+      return res.status(400).json({ erro: 'Você não pode remover o seu próprio perfil de administrador.' });
+  }
+  if (senha) {
+    const senhaFraca = motivoSenhaFraca(senha);
+    if (senhaFraca) return res.status(400).json({ erro: senhaFraca });
+  }
   try {
     const { rows: antes } = await pool.query(
-      'SELECT id, nome, email, perfil, equipe_nome, empresa, ativo FROM usuarios WHERE id = $1', [id]
+      'SELECT id, nome, email, perfil, equipe_nome, empresa, ativo, senha_hash FROM usuarios WHERE id = $1', [id]
     );
     if (!antes.length) return res.status(404).json({ erro: 'Usuário não encontrado' });
-    const anterior = antes[0];
+    const { senha_hash: hashAtual, ...anterior } = antes[0];
+    // Trocar a própria senha exige a senha atual — um token roubado (aparelho
+    // esquecido logado) não basta para tomar a conta. Senha atual errada conta
+    // como tentativa de força bruta, igual ao login.
+    if (senha && propria) {
+      if (!senhaAtual)
+        return res.status(400).json({ erro: 'Informe a senha atual para trocar a sua senha.' });
+      const espera = esperaLogin(req, anterior.email);
+      if (espera) return recusarPorExcesso(req, res, anterior.email, espera);
+      registrarFalhaLogin(req, anterior.email);
+      if (!(await bcrypt.compare(String(senhaAtual), hashAtual))) {
+        auditar(req, {
+          categoria: 'acesso', acao: 'senha_atual_incorreta',
+          entidade: 'usuario', entidadeId: id, entidadeRef: anterior.email,
+          descricao: 'Tentou trocar a própria senha informando a senha atual errada',
+        });
+        return res.status(400).json({ erro: 'Senha atual incorreta.' });
+      }
+      desfazerFalhaLogin(req, anterior.email);
+    }
     const campos = [], vals = [];
     if (nome)  { vals.push(nome.trim()); campos.push(`nome = $${vals.length}`); }
     // O e-mail é a credencial de entrada — só o admin pode trocá-lo.
@@ -673,10 +916,12 @@ app.put('/api/auth/usuarios/:id', qualquerUsuario, async (req, res) => {
         return res.status(400).json({ erro: 'E-mail inválido' });
       vals.push(emailNorm); campos.push(`email = $${vals.length}`);
     }
+    // Senha nova ou conta desativada derrubam as sessões abertas: senão um token
+    // antigo voltaria a valer ao reativar a conta.
+    let derrubarSessoes = false;
     if (senha) {
-      if (String(senha).length < 6)
-        return res.status(400).json({ erro: 'A senha precisa ter ao menos 6 caracteres' });
       vals.push(await bcrypt.hash(String(senha), 12)); campos.push(`senha_hash = $${vals.length}`);
+      derrubarSessoes = true;
     }
     if (u.perfil === 'admin') {
       if (perfil !== undefined) {
@@ -694,20 +939,24 @@ app.put('/api/auth/usuarios/:id', qualquerUsuario, async (req, res) => {
           ? (empresa ? String(empresa).trim() : null) : null;
         vals.push(empNome); campos.push(`empresa = $${vals.length}`);
       }
-      if (ativo !== undefined) { vals.push(!!ativo); campos.push(`ativo = $${vals.length}`); }
+      if (ativo !== undefined) {
+        vals.push(!!ativo); campos.push(`ativo = $${vals.length}`);
+        if (!ativo) derrubarSessoes = true;
+      }
     }
+    if (derrubarSessoes) campos.push('sessao_versao = sessao_versao + 1');
     if (!campos.length) return res.status(400).json({ erro: 'Nada para atualizar' });
     vals.push(id);
     const { rows } = await pool.query(
       `UPDATE usuarios SET ${campos.join(', ')} WHERE id = $${vals.length}
-       RETURNING id, nome, email, perfil, equipe_nome, empresa, ativo`,
+       RETURNING id, nome, email, perfil, equipe_nome, empresa, ativo, sessao_versao`,
       vals
     ).catch(e => {
       if (e.code === '23505') { e.statusHttp = 409; e.message = 'E-mail já cadastrado para outro usuário'; }
       throw e;
     });
     if (!rows.length) return res.status(404).json({ erro: 'Usuário não encontrado' });
-    const depois = rows[0];
+    const { sessao_versao: sessaoVersao, ...depois } = rows[0];
     // Descreve o que mudou de fato — a auditoria precisa dizer o "antes → depois".
     const mudancas = {};
     for (const campo of ['nome', 'email', 'perfil', 'equipe_nome', 'empresa', 'ativo']) {
@@ -729,8 +978,34 @@ app.put('/api/auth/usuarios/:id', qualquerUsuario, async (req, res) => {
       entidade: 'usuario', entidadeId: depois.id, entidadeRef: depois.email,
       descricao, detalhe: mudancas,
     });
+    // Quem trocou a própria senha continua logado neste aparelho com um token novo.
+    if (senha && propria) return res.json({ ...depois, token: emitirToken({ ...depois, sessao_versao: sessaoVersao }) });
     res.json(depois);
   } catch (e) { res.status(e.statusHttp || 500).json({ erro: e.message }); }
+});
+
+// Encerrar sessões (admin): invalida todos os tokens da pessoa — aparelho
+// perdido, celular da equipe trocado de mãos. Ela precisa entrar de novo.
+// Encerrando as próprias, o admin recebe um token novo e segue logado aqui.
+app.post('/api/auth/usuarios/:id/encerrar-sessoes', somenteAdmin, async (req, res) => {
+  try {
+    const { rows } = await pool.query(
+      `UPDATE usuarios SET sessao_versao = sessao_versao + 1 WHERE id = $1
+       RETURNING id, nome, email, perfil, equipe_nome, empresa, sessao_versao`,
+      [req.params.id]
+    );
+    if (!rows.length) return res.status(404).json({ erro: 'Usuário não encontrado' });
+    const alvo = rows[0];
+    const propria = alvo.id === req.usuario.id;
+    auditar(req, {
+      categoria: 'usuario', acao: 'sessoes_encerradas',
+      entidade: 'usuario', entidadeId: alvo.id, entidadeRef: alvo.email,
+      descricao: propria
+        ? 'Encerrou as próprias sessões nos outros aparelhos'
+        : `Encerrou todas as sessões de ${alvo.nome}`,
+    });
+    res.json(propria ? { ok: true, token: emitirToken(alvo) } : { ok: true });
+  } catch (e) { res.status(500).json({ erro: e.message }); }
 });
 
 // Excluir usuário definitivamente (admin).
@@ -780,6 +1055,10 @@ app.get('/api/diagnostico', somenteAdmin, async (req, res) => {
       ORDER BY attnum
     `);
     const total = await pool.query('SELECT COUNT(*)::int AS n FROM ordens_servico');
+    auditar(req, {
+      categoria: 'sistema', acao: 'diagnostico_consultado',
+      descricao: 'Consultou o diagnóstico do banco de dados',
+    });
     res.json({ ok: true, totalOrdens: total.rows[0].n, colunas: colunas.rows });
   } catch (e) { res.status(500).json({ ok: false, erro: e.message }); }
 });
@@ -1618,8 +1897,18 @@ app.get('/api/auditoria', auditores, async (req, res) => {
     const cond = [], params = [];
     const add = (sql, valor) => { params.push(valor); cond.push(sql.replace('?', '$' + params.length)); };
 
-    if (de)  add('criado_em >= ?', new Date(de + 'T00:00:00'));
-    if (ate) add('criado_em <= ?', new Date(ate + 'T23:59:59.999'));
+    // Datas no formato AAAA-MM-DD; qualquer outra coisa é erro do cliente (400).
+    const dia = (v, hora) => {
+      if (typeof v !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(v)) return null;
+      const d = new Date(v + hora);
+      return isNaN(d.getTime()) || d.toISOString().slice(0, 10) !== v ? null : d;
+    };
+    const deData = de ? dia(de, 'T00:00:00Z') : null;
+    const ateData = ate ? dia(ate, 'T23:59:59.999Z') : null;
+    if ((de && !deData) || (ate && !ateData))
+      return res.status(400).json({ erro: 'Data inválida: use o formato AAAA-MM-DD.' });
+    if (deData)  add('criado_em >= ?', new Date(de + 'T00:00:00'));
+    if (ateData) add('criado_em <= ?', new Date(ate + 'T23:59:59.999'));
     if (categoria && categoria !== 'todos') add('categoria = ?', categoria);
     if (acao && acao !== 'todos') add('acao = ?', acao);
     if (usuario && usuario !== 'todos') add('usuario_id = ?', usuario);
@@ -1639,13 +1928,21 @@ app.get('/api/auditoria', auditores, async (req, res) => {
     );
     const { rows } = await pool.query(
       `SELECT id, criado_em, usuario_id, usuario_nome, usuario_email, perfil, empresa,
-              categoria, acao, entidade, entidade_id, entidade_ref, descricao, detalhe, ip, user_agent
+              categoria, acao, entidade, entidade_id, entidade_ref, descricao, detalhe, ip, user_agent, ip_cadeia
          FROM auditoria ${where}
         ORDER BY criado_em DESC, id DESC
         LIMIT ${limite} OFFSET ${offset}`,
       params
     );
 
+    // Quem consulta a auditoria também fica registrado. Só a primeira página:
+    // paginar a mesma busca não gera um registro por página.
+    if (offset === 0) auditar(req, {
+      categoria: 'sistema', acao: 'auditoria_consultada',
+      descricao: 'Consultou o log de auditoria',
+      detalhe: { de: de || null, ate: ate || null, categoria: categoria || null, acao: acao || null,
+                 usuario: usuario || null, q: q ? String(q).slice(0, 100) : null },
+    });
     res.json({ total: totalRows[0].n, limite, offset, itens: rows });
   } catch (e) {
     console.error('GET /api/auditoria:', e.message);
@@ -1723,7 +2020,7 @@ try { _pdfParse = require('pdf-parse'); } catch {}
 
 app.post('/api/protocolos/importar-pdf', criadorOS, async (req, res) => {
   if (!_pdfParse) {
-    return res.status(500).json({ erro: 'Dependência pdf-parse não instalada. Execute npm install no servidor.' });
+    return res.status(503).json({ erro: 'Importação de PDF indisponível no servidor (dependência pdf-parse não instalada).' });
   }
   try {
     const { pdf } = req.body;
@@ -1877,20 +2174,35 @@ app.post('/api/protocolos/importar-pdf', criadorOS, async (req, res) => {
     });
   } catch (e) {
     console.error('importar-pdf:', e.message);
-    res.status(500).json({ erro: 'Erro ao processar PDF: ' + e.message });
+    // arquivo ilegível é problema do arquivo enviado, não do servidor
+    res.status(422).json({ erro: 'Não foi possível ler o PDF: ' + String(e.message || '').slice(0, 200) });
   }
 });
 // ─── fim Protocolo SEN ─────────────────────────────────────────────────────────
 
+// Tratador de erros final. O padrão do Express devolve HTML com stack trace
+// quando NODE_ENV não é "production" (JSON malformado, corpo grande demais).
+// eslint-disable-next-line no-unused-vars
+app.use((err, req, res, next) => {
+  if (res.headersSent) return next(err);
+  const status = err.status || err.statusCode || 500;
+  if (status === 413) return res.status(413).json({ erro: 'Conteúdo grande demais.' });
+  if (status >= 400 && status < 500) return res.status(status).json({ erro: 'Requisição inválida.' });
+  res.status(500).json({ erro: String(err.message || err) });
+});
+
 // Exportado para os testes de integração (legacy/test), que sobem o app numa
 // porta efêmera contra um banco de teste. Em produção (`node legacy/server.js`)
 // o arquivo é o ponto de entrada e abre a porta normalmente.
-module.exports = { app, pool, iniciarBanco, JWT_SECRET };
+module.exports = { app, pool, iniciarBanco, JWT_SECRET, redefinirLimitesLogin };
 
 if (require.main === module) {
   const PORT = process.env.PORT || 3000;
   iniciarBanco().then(() => {
-    app.listen(PORT, () => console.log('Servidor rodando na porta ' + PORT));
+    app.listen(PORT, () => {
+      console.log('Servidor rodando na porta ' + PORT);
+      console.log(`trust proxy = ${JSON.stringify(app.get('trust proxy'))}; limite de login por IP ${LIMITAR_POR_IP ? 'ligado' : 'desligado (defina TRUST_PROXY)'}`);
+    });
   }).catch(err => {
     console.error('Erro ao conectar no banco:', err.message);
     process.exit(1);

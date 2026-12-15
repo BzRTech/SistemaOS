@@ -302,6 +302,13 @@ const ACOES = {
   login:                 { icone: '🔑', label: 'Entrada no sistema' },
   login_falhou:          { icone: '🚫', label: 'Tentativa de entrada recusada', falha: true },
   logout:                { icone: '🚪', label: 'Saída do sistema' },
+  login_bloqueado:       { icone: '⛔', label: 'Entrada bloqueada (excesso de tentativas)', falha: true },
+  senha_atual_incorreta: { icone: '🚫', label: 'Senha atual incorreta na troca de senha', falha: true },
+  acesso_negado:         { icone: '🛑', label: 'Acesso negado', falha: true },
+  token_invalido:        { icone: '⚠️', label: 'Token de acesso inválido (possível falsificação)', falha: true },
+  sessoes_encerradas:    { icone: '📴', label: 'Sessões encerradas' },
+  auditoria_consultada:  { icone: '🧾', label: 'Auditoria consultada' },
+  diagnostico_consultado:{ icone: '🩺', label: 'Diagnóstico consultado' },
   usuario_criado:        { icone: '➕', label: 'Usuário cadastrado' },
   usuario_editado:       { icone: '✏️', label: 'Usuário alterado' },
   usuario_senha_alterada:{ icone: '🔒', label: 'Senha redefinida' },
@@ -327,6 +334,7 @@ const CATEGORIAS = [
   { id: 'acesso',  label: '🔑 Acessos' },
   { id: 'ordem',   label: '📋 O.S.' },
   { id: 'usuario', label: '👥 Usuários' },
+  { id: 'sistema', label: '⚙️ Sistema' },
 ];
 const PERFIL_LABEL = { admin:'Administrador', seinfra:'SEINFRA', assistente:'Assistente', goldman:'Empresa', gestor:'Gestor', equipe:'Equipe' };
 
@@ -488,7 +496,7 @@ function render() {
             <span>👤 ${esc(quem)}</span>
             ${it.empresa ? `<span>🏢 ${esc(it.empresa)}</span>` : ''}
             ${ref ? `<span>🔗 ${esc(ref)}</span>` : ''}
-            ${it.ip ? `<span>🌐 ${esc(it.ip)}</span>` : ''}
+            ${it.ip ? `<span${it.ip_cadeia ? ` title="Cadeia de proxies: ${esc(it.ip_cadeia)}"` : ''}>🌐 ${esc(it.ip)}</span>` : ''}
             ${detalhe ? `<button class="link-detalhe" onclick="alternarDetalhe('${esc(it.id)}')">${aberto ? 'ocultar detalhes' : 'ver detalhes'}</button>` : ''}
           </div>
           ${detalhe ? `<div class="detalhe ${aberto ? 'aberto' : ''}" id="det-${esc(it.id)}">${esc(JSON.stringify(detalhe, null, 2))}</div>` : ''}
@@ -508,15 +516,17 @@ function alternarDetalhe(id) {
 function exportarCSV() {
   if (!ITENS.length) { toast('Nada para exportar com os filtros atuais.'); return; }
   const campo = v => {
-    const s = v === null || v === undefined ? '' : String(v);
+    let s = v === null || v === undefined ? '' : String(v);
+    // endereço/motivo começando com = + - @ viraria fórmula no Excel
+    if (/^[=+\-@\t\r]/.test(s)) s = "'" + s;
     return /[";\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
   };
   const linhas = [
-    ['Data/hora', 'Categoria', 'Ação', 'Descrição', 'Usuário', 'E-mail', 'Perfil', 'Empresa', 'Referência', 'IP'].join(';'),
+    ['Data/hora', 'Categoria', 'Ação', 'Descrição', 'Usuário', 'E-mail', 'Perfil', 'Empresa', 'Referência', 'IP', 'Cadeia de IPs'].join(';'),
     ...ITENS.map(it => [
       fmtDataHora(it.criado_em), it.categoria, (ACOES[it.acao] || {}).label || it.acao,
       it.descricao, it.usuario_nome, it.usuario_email,
-      PERFIL_LABEL[it.perfil] || it.perfil, it.empresa, it.entidade_ref, it.ip,
+      PERFIL_LABEL[it.perfil] || it.perfil, it.empresa, it.entidade_ref, it.ip, it.ip_cadeia,
     ].map(campo).join(';')),
   ];
   // BOM para o Excel abrir os acentos corretamente
