@@ -49,6 +49,42 @@ function lerTrustProxy(v) {
 }
 app.set('trust proxy', lerTrustProxy(process.env.TRUST_PROXY));
 app.use(cors());
+app.disable('x-powered-by');
+
+// Cabeçalhos de segurança em todas as respostas. Sem CSP de scripts: as páginas
+// usam script inline; o que vai aqui não muda o funcionamento delas.
+app.use((req, res, next) => {
+  res.set({
+    'X-Content-Type-Options': 'nosniff',
+    // a impressão usa iframe da própria origem
+    'X-Frame-Options': 'SAMEORIGIN',
+    'Content-Security-Policy': "frame-ancestors 'self'; base-uri 'self'; object-src 'none'",
+    'Referrer-Policy': 'same-origin',
+    // a equipe de campo usa GPS e câmera; o resto fica desligado
+    'Permissions-Policy': 'geolocation=(self), camera=(self), microphone=(), payment=(), usb=()',
+  });
+  if (req.secure) res.set('Strict-Transport-Security', 'max-age=15552000');
+  // respostas da API trazem dados pessoais e fotos: nada de cache no aparelho
+  if (req.path.startsWith('/api/')) res.set('Cache-Control', 'no-store');
+  next();
+});
+
+// Erro 500 não devolve a mensagem interna (texto do Postgres, nomes de colunas):
+// ela vai para o log com um código curto, e o usuário recebe só o código.
+// Fica aqui, e não em cada rota, para valer também para as rotas futuras.
+app.use((req, res, next) => {
+  const json = res.json.bind(res);
+  res.json = (corpo) => {
+    if (res.statusCode >= 500 && corpo && typeof corpo === 'object' && 'erro' in corpo) {
+      const ref = require('crypto').randomBytes(4).toString('hex');
+      console.error(`[erro ${ref}] ${req.method} ${req.originalUrl.split('?')[0]}:`, corpo.erro);
+      return json({ erro: `Erro interno do servidor (código ${ref}). Se persistir, informe este código.`, ref });
+    }
+    return json(corpo);
+  };
+  next();
+});
+
 app.use(express.json({ limit: '20mb' }));
 // Só as páginas e os assets públicos. Servir a pasta inteira expunha o código
 // do servidor, package*.json e os testes.
