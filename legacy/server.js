@@ -680,6 +680,10 @@ const validadores    = autenticar(['admin', 'seinfra', 'gestor']);
 const JANELA_LOGIN_MS = 15 * 60 * 1000;
 const limiteLoginEmail = criarLimitador({ max: 5, janelaMs: JANELA_LOGIN_MS });
 const limiteLoginIp    = criarLimitador({ max: 20, janelaMs: JANELA_LOGIN_MS });
+// Sem TRUST_PROXY configurado, o IP sai do X-Forwarded-For que o próprio cliente
+// envia: contar por ele deixaria um atacante bloquear o IP de outra pessoa (ou o
+// da prefeitura inteira). Nesse caso vale só o limite por e-mail.
+const LIMITAR_POR_IP = app.get('trust proxy') !== true;
 // O bloqueio é auditado uma vez por janela (e-mail + IP), não a cada tentativa,
 // para um ataque não inundar a auditoria.
 const bloqueiosAuditados = new Map();
@@ -688,11 +692,12 @@ const bloqueiosAuditados = new Map();
 const HASH_FICTICIO = bcrypt.hashSync(require('crypto').randomBytes(16).toString('hex'), 12);
 
 function esperaLogin(req, emailNorm) {
-  return Math.max(limiteLoginEmail.bloqueado(emailNorm), limiteLoginIp.bloqueado(ipDaRequisicao(req)));
+  const porIp = LIMITAR_POR_IP ? limiteLoginIp.bloqueado(ipDaRequisicao(req)) : 0;
+  return Math.max(limiteLoginEmail.bloqueado(emailNorm), porIp);
 }
 function registrarFalhaLogin(req, emailNorm) {
   limiteLoginEmail.registrarFalha(emailNorm);
-  limiteLoginIp.registrarFalha(ipDaRequisicao(req));
+  if (LIMITAR_POR_IP) limiteLoginIp.registrarFalha(ipDaRequisicao(req));
 }
 function recusarPorExcesso(req, res, emailNorm, espera) {
   const chave = emailNorm + '|' + ipDaRequisicao(req);
@@ -877,7 +882,7 @@ app.put('/api/auth/usuarios/:id', qualquerUsuario, async (req, res) => {
           entidade: 'usuario', entidadeId: id, entidadeRef: anterior.email,
           descricao: 'Tentou trocar a própria senha informando a senha atual errada',
         });
-        return res.status(403).json({ erro: 'Senha atual incorreta.' });
+        return res.status(400).json({ erro: 'Senha atual incorreta.' });
       }
     }
     const campos = [], vals = [];
@@ -889,12 +894,12 @@ app.put('/api/auth/usuarios/:id', qualquerUsuario, async (req, res) => {
         return res.status(400).json({ erro: 'E-mail inválido' });
       vals.push(emailNorm); campos.push(`email = $${vals.length}`);
     }
+    // Senha nova ou conta desativada derrubam as sessões abertas: senão um token
+    // antigo voltaria a valer ao reativar a conta.
+    let derrubarSessoes = false;
     if (senha) {
-      if (String(senha).length < 6)
-        return res.status(400).json({ erro: 'A senha precisa ter ao menos 6 caracteres' });
       vals.push(await bcrypt.hash(String(senha), 12)); campos.push(`senha_hash = $${vals.length}`);
-      // senha nova derruba as sessões abertas com a senha antiga
-      campos.push('sessao_versao = sessao_versao + 1');
+      derrubarSessoes = true;
     }
     if (u.perfil === 'admin') {
       if (perfil !== undefined) {
@@ -912,8 +917,12 @@ app.put('/api/auth/usuarios/:id', qualquerUsuario, async (req, res) => {
           ? (empresa ? String(empresa).trim() : null) : null;
         vals.push(empNome); campos.push(`empresa = $${vals.length}`);
       }
-      if (ativo !== undefined) { vals.push(!!ativo); campos.push(`ativo = $${vals.length}`); }
+      if (ativo !== undefined) {
+        vals.push(!!ativo); campos.push(`ativo = $${vals.length}`);
+        if (!ativo) derrubarSessoes = true;
+      }
     }
+    if (derrubarSessoes) campos.push('sessao_versao = sessao_versao + 1');
     if (!campos.length) return res.status(400).json({ erro: 'Nada para atualizar' });
     vals.push(id);
     const { rows } = await pool.query(
@@ -2147,6 +2156,16 @@ app.post('/api/protocolos/importar-pdf', criadorOS, async (req, res) => {
   }
 });
 // ─── fim Protocolo SEN ─────────────────────────────────────────────────────────
+
+// Tratador de erros final. O padrão do Express devolve HTML com stack trace
+// quando NODE_ENV não é "production" (JSON malformado, corpo grande demais).
+// eslint-disable-next-line no-unused-vars
+app.use((err, req, res, next) => {
+  const status = err.status || err.statusCode || 500;
+  if (status === 413) return res.status(413).json({ erro: 'Conteúdo grande demais.' });
+  if (status >= 400 && status < 500) return res.status(status).json({ erro: 'Requisição inválida.' });
+  res.status(500).json({ erro: String(err.message || err) });
+});
 
 // Exportado para os testes de integração (legacy/test), que sobem o app numa
 // porta efêmera contra um banco de teste. Em produção (`node legacy/server.js`)

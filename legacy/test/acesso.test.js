@@ -12,6 +12,8 @@ describe('acesso', { skip: !temBanco && 'defina TEST_DATABASE_URL' }, () => {
   let t, admin, hash;
 
   before(async () => {
+    // com TRUST_PROXY configurado o IP é confiável e o limite por IP fica ligado
+    process.env.TRUST_PROXY = 'loopback';
     t = await subirServidor();
     admin = await t.criarUsuario('admin');
     hash = await bcrypt.hash(SENHA, 4);
@@ -122,6 +124,20 @@ describe('acesso', { skip: !temBanco && 'defina TEST_DATABASE_URL' }, () => {
       assert.equal((await t.api('GET', '/api/auth/me', r.json.token)).status, 200);
     });
 
+    test('desativar a conta derruba as sessões (reativar não ressuscita tokens antigos)', async () => {
+      const u = await usuarioComSenha();
+      const tk = (await login(u.email, SENHA)).json.token;
+      assert.equal((await t.api('PUT', `/api/auth/usuarios/${u.id}`, admin.token, { ativo: false })).status, 200);
+      assert.equal((await t.api('PUT', `/api/auth/usuarios/${u.id}`, admin.token, { ativo: true })).status, 200);
+      assert.equal((await t.api('GET', '/api/auth/me', tk)).status, 401);
+    });
+
+    test('desativar e trocar a senha na mesma edição funciona', async () => {
+      const u = await usuarioComSenha();
+      const r = await t.api('PUT', `/api/auth/usuarios/${u.id}`, admin.token, { ativo: false, senha: 'outra-senha-9' });
+      assert.equal(r.status, 200);
+    });
+
     test('admin encerra todas as sessões de um usuário', async () => {
       const u = await usuarioComSenha();
       const tk = (await login(u.email, SENHA)).json.token;
@@ -161,7 +177,9 @@ describe('acesso', { skip: !temBanco && 'defina TEST_DATABASE_URL' }, () => {
       assert.match(sem.json.erro, /senha atual/i);
       const errada = await t.api('PUT', `/api/auth/usuarios/${u.id}`, tk,
         { senha: 'outra-senha-1', senhaAtual: 'nao-e-essa' });
-      assert.equal(errada.status, 403);
+      // 400, e não 403: senha errada não é falta de permissão (nem vira acesso_negado)
+      assert.equal(errada.status, 400);
+      assert.match(errada.json.erro, /senha atual incorreta/i);
       // a senha não mudou
       assert.equal((await login(u.email, SENHA)).status, 200);
     });

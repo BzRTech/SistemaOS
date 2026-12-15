@@ -57,6 +57,34 @@ describe('endurecimento', { skip: !temBanco && 'defina TEST_DATABASE_URL' }, () 
     assert.equal(r.json.erro, 'Email e senha obrigatórios');
   });
 
+  test('JSON malformado responde 400 em JSON, sem stack trace', async () => {
+    const r = await fetch(t.base + '/api/auth/login', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{"email": ',
+    });
+    assert.equal(r.status, 400);
+    const corpo = await r.text();
+    assert.doesNotMatch(corpo, /at .*\.js|node_modules|SyntaxError/);
+    assert.ok(JSON.parse(corpo).erro);
+  });
+
+  test('sem TRUST_PROXY, um X-Forwarded-For forjado não bloqueia o IP de ninguém', async () => {
+    require('../server.js').redefinirLimitesLogin();
+    for (let i = 0; i < 25; i++) {
+      await fetch(t.base + '/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '198.51.100.7' },
+        body: JSON.stringify({ email: `x${i}@teste.local`, senha: 'errada' }),
+      });
+    }
+    // outra pessoa "no mesmo IP" (o forjado) ainda consegue tentar
+    const r = await fetch(t.base + '/api/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '198.51.100.7' },
+      body: JSON.stringify({ email: 'outra@teste.local', senha: 'qualquer' }),
+    });
+    assert.equal(r.status, 401);
+  });
+
   test('o módulo de segurança não é servido como arquivo', async () => {
     assert.equal((await fetch(t.base + '/seguranca.js')).status, 404);
   });
