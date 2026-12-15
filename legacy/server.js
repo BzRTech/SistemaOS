@@ -38,7 +38,16 @@ const JWT_SECRET = process.env.JWT_SECRET || (() => {
 })();
 const JWT_EXPIRY = '8h';
 
-app.set('trust proxy', true);
+// Quantos proxies à frente do app são confiáveis para o IP do cliente
+// (X-Forwarded-For). O padrão `true` confia em toda a cadeia, e o IP pode ser
+// forjado pelo próprio cliente. Em produção, defina TRUST_PROXY com o número de
+// proxies do provedor (ex.: 1) — a auditoria guarda a cadeia completa de todo modo.
+function lerTrustProxy(v) {
+  if (v === undefined || v === '' || v === 'true') return true;
+  if (v === 'false') return false;
+  return /^\d+$/.test(v) ? Number(v) : v;
+}
+app.set('trust proxy', lerTrustProxy(process.env.TRUST_PROXY));
 app.use(cors());
 app.use(express.json({ limit: '20mb' }));
 // Só as páginas e os assets públicos. Servir a pasta inteira expunha o código
@@ -341,6 +350,35 @@ async function iniciarBanco() {
   await pool.query(`CREATE INDEX IF NOT EXISTS idx_auditoria_categoria ON auditoria (categoria)`);
   await pool.query(`CREATE INDEX IF NOT EXISTS idx_auditoria_usuario ON auditoria (usuario_id)`);
   await pool.query(`CREATE INDEX IF NOT EXISTS idx_auditoria_entidade ON auditoria (entidade_id)`);
+  // X-Forwarded-For como chegou: permite conferir o IP quando há proxies na frente.
+  await pool.query(`ALTER TABLE auditoria ADD COLUMN IF NOT EXISTS ip_cadeia TEXT`);
+  // A auditoria é somente inserção: o banco recusa UPDATE, DELETE e TRUNCATE,
+  // mesmo vindos de um bug no app ou de alguém com acesso ao banco pelo app.
+  // (Para expurgo por retenção, o DBA desabilita a trigger conscientemente.)
+  await pool.query(`
+    CREATE OR REPLACE FUNCTION auditoria_somente_insercao() RETURNS trigger
+    LANGUAGE plpgsql AS $f$
+    BEGIN
+      RAISE EXCEPTION 'auditoria é somente inserção: registros não podem ser alterados nem apagados';
+    END
+    $f$
+  `);
+  await pool.query(`
+    DO $trg$
+    BEGIN
+      IF NOT EXISTS (SELECT 1 FROM pg_trigger
+                      WHERE tgname = 'auditoria_imutavel' AND tgrelid = 'auditoria'::regclass) THEN
+        CREATE TRIGGER auditoria_imutavel BEFORE UPDATE OR DELETE ON auditoria
+          FOR EACH ROW EXECUTE FUNCTION auditoria_somente_insercao();
+      END IF;
+      IF NOT EXISTS (SELECT 1 FROM pg_trigger
+                      WHERE tgname = 'auditoria_sem_truncate' AND tgrelid = 'auditoria'::regclass) THEN
+        CREATE TRIGGER auditoria_sem_truncate BEFORE TRUNCATE ON auditoria
+          FOR EACH STATEMENT EXECUTE FUNCTION auditoria_somente_insercao();
+      END IF;
+    END
+    $trg$
+  `);
 
   console.log('Banco de dados pronto!');
 }
@@ -475,11 +513,15 @@ async function buscarOS(id) {
 // por isso qualquer erro de gravação é apenas logado no console.
 const CATEGORIAS_AUDITORIA = ['acesso', 'ordem', 'usuario', 'sistema'];
 
+// IP do cliente segundo o `trust proxy` (TRUST_PROXY).
 function ipDaRequisicao(req) {
-  const fwd = req.headers['x-forwarded-for'];
-  const ip = (Array.isArray(fwd) ? fwd[0] : (fwd || '').split(',')[0].trim())
-    || req.ip || (req.socket && req.socket.remoteAddress) || '';
+  const ip = req.ip || (req.socket && req.socket.remoteAddress) || '';
   return ip.replace(/^::ffff:/, '').slice(0, 60) || null;
+}
+function cadeiaDeIps(req) {
+  const fwd = req.headers['x-forwarded-for'];
+  const v = Array.isArray(fwd) ? fwd.join(', ') : fwd;
+  return v ? String(v).slice(0, 300) : null;
 }
 
 async function auditar(req, dados) {
@@ -489,8 +531,8 @@ async function auditar(req, dados) {
       `INSERT INTO auditoria
          (id, usuario_id, usuario_nome, usuario_email, perfil, empresa,
           categoria, acao, entidade, entidade_id, entidade_ref, descricao,
-          detalhe, ip, user_agent)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)`,
+          detalhe, ip, user_agent, ip_cadeia)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
       [
         uuidv4(), u.id || null, u.nome || null, u.email || null,
         u.perfil || null, u.empresa || null,
@@ -503,6 +545,7 @@ async function auditar(req, dados) {
         JSON.stringify(dados.detalhe || {}),
         req ? ipDaRequisicao(req) : null,
         req ? String(req.headers['user-agent'] || '').slice(0, 300) : null,
+        req ? cadeiaDeIps(req) : null,
       ]
     );
   } catch (e) {
@@ -520,13 +563,42 @@ function emitirToken(u) {
   return jwt.sign(payload, JWT_SECRET, { expiresIn: JWT_EXPIRY });
 }
 
+// Eventos de segurança que um atacante pode repetir à vontade (token forjado,
+// insistir numa rota proibida) são auditados com limite por origem, para não
+// inundar a auditoria: o primeiro registro basta para acender o alerta.
+const avisosTokenInvalido = criarLimitador({ max: 5, janelaMs: 60 * 1000 });
+const avisosAcessoNegado  = criarLimitador({ max: 20, janelaMs: 60 * 1000 });
+function auditarComLimite(limitador, chave, req, dados) {
+  if (limitador.bloqueado(chave)) return;
+  limitador.registrarFalha(chave);
+  auditar(req, dados);
+}
+
+// Token com assinatura inválida não é sessão expirada: é alguém tentando forjar
+// ou adulterar um token. O `sub` alegado vai no detalhe, mas não como autor.
+function auditarTokenInvalido(req, token, erro) {
+  const alegado = jwt.decode(token) || {};
+  auditarComLimite(avisosTokenInvalido, ipDaRequisicao(req), req, {
+    categoria: 'acesso', acao: 'token_invalido', usuario: {},
+    entidadeRef: `${req.method} ${req.path}`,
+    descricao: 'Requisição com token de acesso inválido (assinatura não confere ou token malformado)',
+    detalhe: { motivo: String(erro.message || '').slice(0, 100), subAlegado: alegado.sub || null },
+  });
+}
+
 function autenticar(papeis) {
   return async (req, res, next) => {
     const header = req.headers.authorization || '';
     const token  = header.startsWith('Bearer ') ? header.slice(7) : null;
     if (!token) return res.status(401).json({ erro: 'Não autenticado' });
+    let payload;
     try {
-      const payload = jwt.verify(token, JWT_SECRET);
+      payload = jwt.verify(token, JWT_SECRET);
+    } catch (e) {
+      if (e.name === 'JsonWebTokenError') auditarTokenInvalido(req, token, e);
+      return res.status(401).json({ erro: 'Token inválido ou expirado' });
+    }
+    try {
       const { rows } = await pool.query(
         'SELECT id, nome, email, perfil, equipe_nome, empresa, ativo, sessao_versao FROM usuarios WHERE id = $1',
         [payload.sub]
@@ -538,11 +610,20 @@ function autenticar(papeis) {
       if ((Number(payload.sv) || 0) !== sessao_versao)
         return res.status(401).json({ erro: 'Sessão encerrada. Entre novamente.' });
       req.usuario = usuario;
+      // Toda recusa por permissão (aqui ou nas regras da rota) vira registro.
+      res.on('finish', () => {
+        if (res.statusCode !== 403) return;
+        auditarComLimite(avisosAcessoNegado, usuario.id, req, {
+          categoria: 'acesso', acao: 'acesso_negado',
+          entidadeRef: `${req.method} ${req.baseUrl}${req.path}`,
+          descricao: 'Tentou uma operação sem permissão',
+        });
+      });
       if (papeis && papeis.length && !papeis.includes(usuario.perfil))
         return res.status(403).json({ erro: 'Sem permissão para esta operação' });
       next();
-    } catch {
-      res.status(401).json({ erro: 'Token inválido ou expirado' });
+    } catch (e) {
+      res.status(500).json({ erro: e.message });
     }
   };
 }
@@ -907,6 +988,10 @@ app.get('/api/diagnostico', somenteAdmin, async (req, res) => {
       ORDER BY attnum
     `);
     const total = await pool.query('SELECT COUNT(*)::int AS n FROM ordens_servico');
+    auditar(req, {
+      categoria: 'sistema', acao: 'diagnostico_consultado',
+      descricao: 'Consultou o diagnóstico do banco de dados',
+    });
     res.json({ ok: true, totalOrdens: total.rows[0].n, colunas: colunas.rows });
   } catch (e) { res.status(500).json({ ok: false, erro: e.message }); }
 });
@@ -1745,8 +1830,18 @@ app.get('/api/auditoria', auditores, async (req, res) => {
     const cond = [], params = [];
     const add = (sql, valor) => { params.push(valor); cond.push(sql.replace('?', '$' + params.length)); };
 
-    if (de)  add('criado_em >= ?', new Date(de + 'T00:00:00'));
-    if (ate) add('criado_em <= ?', new Date(ate + 'T23:59:59.999'));
+    // Datas no formato AAAA-MM-DD; qualquer outra coisa é erro do cliente (400).
+    const dia = (v, hora) => {
+      if (typeof v !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(v)) return null;
+      const d = new Date(v + hora);
+      return isNaN(d.getTime()) || d.toISOString().slice(0, 10) !== v ? null : d;
+    };
+    const deData = de ? dia(de, 'T00:00:00Z') : null;
+    const ateData = ate ? dia(ate, 'T23:59:59.999Z') : null;
+    if ((de && !deData) || (ate && !ateData))
+      return res.status(400).json({ erro: 'Data inválida: use o formato AAAA-MM-DD.' });
+    if (deData)  add('criado_em >= ?', new Date(de + 'T00:00:00'));
+    if (ateData) add('criado_em <= ?', new Date(ate + 'T23:59:59.999'));
     if (categoria && categoria !== 'todos') add('categoria = ?', categoria);
     if (acao && acao !== 'todos') add('acao = ?', acao);
     if (usuario && usuario !== 'todos') add('usuario_id = ?', usuario);
@@ -1766,13 +1861,21 @@ app.get('/api/auditoria', auditores, async (req, res) => {
     );
     const { rows } = await pool.query(
       `SELECT id, criado_em, usuario_id, usuario_nome, usuario_email, perfil, empresa,
-              categoria, acao, entidade, entidade_id, entidade_ref, descricao, detalhe, ip, user_agent
+              categoria, acao, entidade, entidade_id, entidade_ref, descricao, detalhe, ip, user_agent, ip_cadeia
          FROM auditoria ${where}
         ORDER BY criado_em DESC, id DESC
         LIMIT ${limite} OFFSET ${offset}`,
       params
     );
 
+    // Quem consulta a auditoria também fica registrado. Só a primeira página:
+    // paginar a mesma busca não gera um registro por página.
+    if (offset === 0) auditar(req, {
+      categoria: 'sistema', acao: 'auditoria_consultada',
+      descricao: 'Consultou o log de auditoria',
+      detalhe: { de: de || null, ate: ate || null, categoria: categoria || null, acao: acao || null,
+                 usuario: usuario || null, q: q ? String(q).slice(0, 100) : null },
+    });
     res.json({ total: totalRows[0].n, limite, offset, itens: rows });
   } catch (e) {
     console.error('GET /api/auditoria:', e.message);
