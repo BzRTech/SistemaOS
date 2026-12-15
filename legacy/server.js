@@ -10,6 +10,7 @@ const {
   podeAcessarOS, motivoBloqueioEdicao, acrescentarHistorico,
   fotoValida, fotosValidas, fotosNovasValidas, gpsValido,
 } = require('./regras');
+const { criarLimitador, motivoSenhaFraca } = require('./seguranca');
 const ERRO_GPS_INVALIDO = 'GPS inválido: envie as coordenadas como "latitude,longitude".';
 const ERRO_FOTO_INVALIDA = 'Foto inválida: envie uma imagem (JPEG, PNG, WebP ou GIF).';
 
@@ -291,6 +292,9 @@ async function iniciarBanco() {
   await pool.query(`ALTER TABLE usuarios ADD COLUMN IF NOT EXISTS equipe_nome TEXT`);
   // Migração: adicionar coluna empresa para vincular equipe à empresa
   await pool.query(`ALTER TABLE usuarios ADD COLUMN IF NOT EXISTS empresa TEXT`);
+  // Versão da sessão: vai dentro do token (claim `sv`). Incrementar invalida
+  // todos os tokens já emitidos para a pessoa (troca de senha, "encerrar sessões").
+  await pool.query(`ALTER TABLE usuarios ADD COLUMN IF NOT EXISTS sessao_versao INTEGER NOT NULL DEFAULT 0`);
 
   // Cria o primeiro usuário (admin) se o banco estiver vazio
   const { rows: semUsuarios } = await pool.query('SELECT id FROM usuarios LIMIT 1');
@@ -507,6 +511,15 @@ async function auditar(req, dados) {
 }
 
 // ─── Auth / usuários ───────────────────────────────────────────────────────────
+// Emite o token de acesso. `sv` é a versão da sessão: quando muda no banco
+// (troca de senha, "encerrar sessões"), os tokens antigos deixam de valer.
+function emitirToken(u) {
+  const payload = { sub: u.id, perfil: u.perfil, sv: Number(u.sessao_versao) || 0 };
+  if (u.equipe_nome) payload.equipe_nome = u.equipe_nome;
+  if (u.empresa) payload.empresa = u.empresa;
+  return jwt.sign(payload, JWT_SECRET, { expiresIn: JWT_EXPIRY });
+}
+
 function autenticar(papeis) {
   return async (req, res, next) => {
     const header = req.headers.authorization || '';
@@ -515,13 +528,17 @@ function autenticar(papeis) {
     try {
       const payload = jwt.verify(token, JWT_SECRET);
       const { rows } = await pool.query(
-        'SELECT id, nome, email, perfil, equipe_nome, empresa, ativo FROM usuarios WHERE id = $1',
+        'SELECT id, nome, email, perfil, equipe_nome, empresa, ativo, sessao_versao FROM usuarios WHERE id = $1',
         [payload.sub]
       );
       if (!rows.length || !rows[0].ativo)
         return res.status(401).json({ erro: 'Usuário inválido ou inativo' });
-      req.usuario = rows[0];
-      if (papeis && papeis.length && !papeis.includes(rows[0].perfil))
+      const { sessao_versao, ...usuario } = rows[0];
+      // Tokens emitidos antes desta versão não têm `sv`: valem como versão 0.
+      if ((Number(payload.sv) || 0) !== sessao_versao)
+        return res.status(401).json({ erro: 'Sessão encerrada. Entre novamente.' });
+      req.usuario = usuario;
+      if (papeis && papeis.length && !papeis.includes(usuario.perfil))
         return res.status(403).json({ erro: 'Sem permissão para esta operação' });
       next();
     } catch {
@@ -539,12 +556,60 @@ const criadorOS      = autenticar(['admin', 'seinfra', 'assistente']);
 // Quem pode validar o serviço: gestor (etapa da empresa) e SEINFRA (etapa final).
 const validadores    = autenticar(['admin', 'seinfra', 'gestor']);
 
+// ─── Proteção contra força bruta ─────────────────────────────────────────────
+// Conta as senhas erradas por e-mail (adivinhar a senha de uma conta) e por IP
+// (testar muitas contas). Estourado o limite, a entrada fica recusada (429) até
+// as falhas antigas saírem da janela — mesmo com a senha certa.
+const JANELA_LOGIN_MS = 15 * 60 * 1000;
+const limiteLoginEmail = criarLimitador({ max: 5, janelaMs: JANELA_LOGIN_MS });
+const limiteLoginIp    = criarLimitador({ max: 20, janelaMs: JANELA_LOGIN_MS });
+// O bloqueio é auditado uma vez por janela (e-mail + IP), não a cada tentativa,
+// para um ataque não inundar a auditoria.
+const bloqueiosAuditados = new Map();
+// Hash de uma senha qualquer: e-mail inexistente também passa pelo bcrypt, para
+// o tempo de resposta não revelar quais e-mails estão cadastrados.
+const HASH_FICTICIO = bcrypt.hashSync(require('crypto').randomBytes(16).toString('hex'), 12);
+
+function esperaLogin(req, emailNorm) {
+  return Math.max(limiteLoginEmail.bloqueado(emailNorm), limiteLoginIp.bloqueado(ipDaRequisicao(req)));
+}
+function registrarFalhaLogin(req, emailNorm) {
+  limiteLoginEmail.registrarFalha(emailNorm);
+  limiteLoginIp.registrarFalha(ipDaRequisicao(req));
+}
+function recusarPorExcesso(req, res, emailNorm, espera) {
+  const chave = emailNorm + '|' + ipDaRequisicao(req);
+  const agora = Date.now();
+  if (!(bloqueiosAuditados.get(chave) > agora)) {
+    if (bloqueiosAuditados.size > 10000) bloqueiosAuditados.clear();
+    bloqueiosAuditados.set(chave, agora + espera);
+    auditar(req, {
+      categoria: 'acesso', acao: 'login_bloqueado',
+      usuario: req.usuario || { email: emailNorm },
+      entidade: 'usuario', entidadeRef: emailNorm,
+      descricao: 'Entrada bloqueada temporariamente por excesso de tentativas com senha errada',
+      detalhe: { esperaSegundos: Math.ceil(espera / 1000) },
+    });
+  }
+  res.set('Retry-After', String(Math.ceil(espera / 1000)));
+  return res.status(429).json({
+    erro: `Muitas tentativas com senha errada. Tente de novo em ${Math.ceil(espera / 60000)} minuto(s).`,
+  });
+}
+function redefinirLimitesLogin() {
+  limiteLoginEmail.redefinir();
+  limiteLoginIp.redefinir();
+  bloqueiosAuditados.clear();
+}
+
 // Login
 app.post('/api/auth/login', async (req, res) => {
-  const { email, senha } = req.body;
+  const { email, senha } = req.body || {};
   if (!email || !senha) return res.status(400).json({ erro: 'Email e senha obrigatórios' });
   const emailNorm = String(email).toLowerCase().trim();
   try {
+    const espera = esperaLogin(req, emailNorm);
+    if (espera) return recusarPorExcesso(req, res, emailNorm, espera);
     const { rows } = await pool.query(
       'SELECT * FROM usuarios WHERE email = $1',
       [emailNorm]
@@ -552,6 +617,8 @@ app.post('/api/auth/login', async (req, res) => {
     const u = rows[0];
     // Toda tentativa de entrada (inclusive as que falham) fica registrada.
     if (!u || !u.ativo) {
+      await bcrypt.compare(String(senha), HASH_FICTICIO);
+      registrarFalhaLogin(req, emailNorm);
       auditar(req, {
         categoria: 'acesso', acao: 'login_falhou',
         usuario: u ? { id: u.id, nome: u.nome, email: u.email, perfil: u.perfil, empresa: u.empresa } : { email: emailNorm },
@@ -562,6 +629,7 @@ app.post('/api/auth/login', async (req, res) => {
     }
     const ok = await bcrypt.compare(String(senha), u.senha_hash);
     if (!ok) {
+      registrarFalhaLogin(req, emailNorm);
       auditar(req, {
         categoria: 'acesso', acao: 'login_falhou',
         usuario: { id: u.id, nome: u.nome, email: u.email, perfil: u.perfil, empresa: u.empresa },
@@ -570,6 +638,7 @@ app.post('/api/auth/login', async (req, res) => {
       });
       return res.status(401).json({ erro: 'Credenciais inválidas' });
     }
+    limiteLoginEmail.limpar(emailNorm);
     await pool.query('UPDATE usuarios SET ultimo_acesso = NOW() WHERE id = $1', [u.id]);
     auditar(req, {
       categoria: 'acesso', acao: 'login',
@@ -577,10 +646,7 @@ app.post('/api/auth/login', async (req, res) => {
       entidade: 'usuario', entidadeId: u.id, entidadeRef: u.email,
       descricao: `Entrou no sistema como ${u.perfil}`,
     });
-    const payload = { sub: u.id, perfil: u.perfil };
-    if (u.equipe_nome) payload.equipe_nome = u.equipe_nome;
-    if (u.empresa) payload.empresa = u.empresa;
-    const token = jwt.sign(payload, JWT_SECRET, { expiresIn: JWT_EXPIRY });
+    const token = emitirToken(u);
     const usuario = { id: u.id, nome: u.nome, email: u.email, perfil: u.perfil };
     if (u.equipe_nome) usuario.equipe_nome = u.equipe_nome;
     if (u.empresa) usuario.empresa = u.empresa;
@@ -620,6 +686,8 @@ app.post('/api/auth/usuarios', somenteAdmin, async (req, res) => {
     return res.status(400).json({ erro: 'Campos obrigatórios: nome, email, senha, perfil' });
   if (!PERFIS_VALIDOS.includes(perfil))
     return res.status(400).json({ erro: 'Perfil inválido' });
+  const senhaFraca = motivoSenhaFraca(senha);
+  if (senhaFraca) return res.status(400).json({ erro: senhaFraca });
   if (perfil === 'equipe') {
     if (!equipe_nome || !EQUIPES_VALIDAS.includes(equipe_nome))
       return res.status(400).json({ erro: 'equipe_nome obrigatório para perfil equipe (Equipe 1 a Equipe 6)' });
@@ -657,13 +725,44 @@ app.put('/api/auth/usuarios/:id', qualquerUsuario, async (req, res) => {
   const u = req.usuario;
   if (u.perfil !== 'admin' && u.id !== id)
     return res.status(403).json({ erro: 'Sem permissão' });
-  const { nome, email, senha, perfil, equipe_nome, empresa, ativo } = req.body;
+  const { nome, email, senha, senhaAtual, perfil, equipe_nome, empresa, ativo } = req.body || {};
+  const propria = u.id === id;
+  // O admin não pode se trancar para fora: a tela já esconde essas ações para a
+  // própria conta, e o servidor garante.
+  if (propria && u.perfil === 'admin') {
+    if (ativo !== undefined && !ativo)
+      return res.status(400).json({ erro: 'Você não pode desativar a própria conta.' });
+    if (perfil !== undefined && perfil !== 'admin')
+      return res.status(400).json({ erro: 'Você não pode remover o seu próprio perfil de administrador.' });
+  }
+  if (senha) {
+    const senhaFraca = motivoSenhaFraca(senha);
+    if (senhaFraca) return res.status(400).json({ erro: senhaFraca });
+  }
   try {
     const { rows: antes } = await pool.query(
-      'SELECT id, nome, email, perfil, equipe_nome, empresa, ativo FROM usuarios WHERE id = $1', [id]
+      'SELECT id, nome, email, perfil, equipe_nome, empresa, ativo, senha_hash FROM usuarios WHERE id = $1', [id]
     );
     if (!antes.length) return res.status(404).json({ erro: 'Usuário não encontrado' });
-    const anterior = antes[0];
+    const { senha_hash: hashAtual, ...anterior } = antes[0];
+    // Trocar a própria senha exige a senha atual — um token roubado (aparelho
+    // esquecido logado) não basta para tomar a conta. Senha atual errada conta
+    // como tentativa de força bruta, igual ao login.
+    if (senha && propria) {
+      if (!senhaAtual)
+        return res.status(400).json({ erro: 'Informe a senha atual para trocar a sua senha.' });
+      const espera = esperaLogin(req, anterior.email);
+      if (espera) return recusarPorExcesso(req, res, anterior.email, espera);
+      if (!(await bcrypt.compare(String(senhaAtual), hashAtual))) {
+        registrarFalhaLogin(req, anterior.email);
+        auditar(req, {
+          categoria: 'acesso', acao: 'senha_atual_incorreta',
+          entidade: 'usuario', entidadeId: id, entidadeRef: anterior.email,
+          descricao: 'Tentou trocar a própria senha informando a senha atual errada',
+        });
+        return res.status(403).json({ erro: 'Senha atual incorreta.' });
+      }
+    }
     const campos = [], vals = [];
     if (nome)  { vals.push(nome.trim()); campos.push(`nome = $${vals.length}`); }
     // O e-mail é a credencial de entrada — só o admin pode trocá-lo.
@@ -677,6 +776,8 @@ app.put('/api/auth/usuarios/:id', qualquerUsuario, async (req, res) => {
       if (String(senha).length < 6)
         return res.status(400).json({ erro: 'A senha precisa ter ao menos 6 caracteres' });
       vals.push(await bcrypt.hash(String(senha), 12)); campos.push(`senha_hash = $${vals.length}`);
+      // senha nova derruba as sessões abertas com a senha antiga
+      campos.push('sessao_versao = sessao_versao + 1');
     }
     if (u.perfil === 'admin') {
       if (perfil !== undefined) {
@@ -700,14 +801,14 @@ app.put('/api/auth/usuarios/:id', qualquerUsuario, async (req, res) => {
     vals.push(id);
     const { rows } = await pool.query(
       `UPDATE usuarios SET ${campos.join(', ')} WHERE id = $${vals.length}
-       RETURNING id, nome, email, perfil, equipe_nome, empresa, ativo`,
+       RETURNING id, nome, email, perfil, equipe_nome, empresa, ativo, sessao_versao`,
       vals
     ).catch(e => {
       if (e.code === '23505') { e.statusHttp = 409; e.message = 'E-mail já cadastrado para outro usuário'; }
       throw e;
     });
     if (!rows.length) return res.status(404).json({ erro: 'Usuário não encontrado' });
-    const depois = rows[0];
+    const { sessao_versao: sessaoVersao, ...depois } = rows[0];
     // Descreve o que mudou de fato — a auditoria precisa dizer o "antes → depois".
     const mudancas = {};
     for (const campo of ['nome', 'email', 'perfil', 'equipe_nome', 'empresa', 'ativo']) {
@@ -729,8 +830,34 @@ app.put('/api/auth/usuarios/:id', qualquerUsuario, async (req, res) => {
       entidade: 'usuario', entidadeId: depois.id, entidadeRef: depois.email,
       descricao, detalhe: mudancas,
     });
+    // Quem trocou a própria senha continua logado neste aparelho com um token novo.
+    if (senha && propria) return res.json({ ...depois, token: emitirToken({ ...depois, sessao_versao: sessaoVersao }) });
     res.json(depois);
   } catch (e) { res.status(e.statusHttp || 500).json({ erro: e.message }); }
+});
+
+// Encerrar sessões (admin): invalida todos os tokens da pessoa — aparelho
+// perdido, celular da equipe trocado de mãos. Ela precisa entrar de novo.
+// Encerrando as próprias, o admin recebe um token novo e segue logado aqui.
+app.post('/api/auth/usuarios/:id/encerrar-sessoes', somenteAdmin, async (req, res) => {
+  try {
+    const { rows } = await pool.query(
+      `UPDATE usuarios SET sessao_versao = sessao_versao + 1 WHERE id = $1
+       RETURNING id, nome, email, perfil, equipe_nome, empresa, sessao_versao`,
+      [req.params.id]
+    );
+    if (!rows.length) return res.status(404).json({ erro: 'Usuário não encontrado' });
+    const alvo = rows[0];
+    const propria = alvo.id === req.usuario.id;
+    auditar(req, {
+      categoria: 'usuario', acao: 'sessoes_encerradas',
+      entidade: 'usuario', entidadeId: alvo.id, entidadeRef: alvo.email,
+      descricao: propria
+        ? 'Encerrou as próprias sessões nos outros aparelhos'
+        : `Encerrou todas as sessões de ${alvo.nome}`,
+    });
+    res.json(propria ? { ok: true, token: emitirToken(alvo) } : { ok: true });
+  } catch (e) { res.status(500).json({ erro: e.message }); }
 });
 
 // Excluir usuário definitivamente (admin).
@@ -1885,7 +2012,7 @@ app.post('/api/protocolos/importar-pdf', criadorOS, async (req, res) => {
 // Exportado para os testes de integração (legacy/test), que sobem o app numa
 // porta efêmera contra um banco de teste. Em produção (`node legacy/server.js`)
 // o arquivo é o ponto de entrada e abre a porta normalmente.
-module.exports = { app, pool, iniciarBanco, JWT_SECRET };
+module.exports = { app, pool, iniciarBanco, JWT_SECRET, redefinirLimitesLogin };
 
 if (require.main === module) {
   const PORT = process.env.PORT || 3000;
